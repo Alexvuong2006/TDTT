@@ -238,25 +238,88 @@ Chúc mừng bạn! Sau khi đọc xong Phần A, bạn đã nắm đủ 100% ng
 <a id="chuong-5"></a>
 ## Chương 5: Đồ án 0 yêu cầu gì? Tư duy thiết kế 4 câu hỏi & Luồng chạy 10 bước
 
-### 5.1. Tự thiết kế Đồ án 0 bằng 4 câu hỏi logic
-Đề bài yêu cầu: **Tạo system call `trace(int mask)` để theo dõi các syscall của tiến trình gọi nó và các tiến trình con của nó, in ra `<pid>: syscall <tên> -> <giá_trị_trả_về>`.**
+### 5.1. Tư duy thiết kế Đồ án 0 từ con số 0 (Ghép từng mảnh ghép một!)
 
-Nếu bạn là kỹ sư thiết kế tính năng này từ đầu, bạn chỉ cần tự hỏi và trả lời đúng **4 câu hỏi**:
+Trước khi nhìn vào code thật, hãy tạm quên hết mọi file phức tạp đi. Hãy đặt mình vào vị trí một sinh viên **tự nghĩ cách làm Đồ án 0 từ đầu**.
 
-1. **Câu hỏi 1: Làm sao chương trình User gọi được `trace(mask)` và bấm chuông `ecall` vào Kernel?**
-   - Cần đặt mã số `SYS_trace = 22` trong `kernel/syscall.h`.
-   - Cần khai báo hàm `int trace(int);` trong `user/user.h` để chương trình User biên dịch được.
-   - Cần thêm `entry("trace");` trong `user/usys.pl` để sinh đoạn Assembly (`li a7, 22; ecall; ret`).
-   - Cần chương trình `user/trace.c` (đã có sẵn ở nhánh `syscall`) và đăng ký `$U/_trace\` vào `Makefile`.
-2. **Câu hỏi 2: Kernel cất con số `mask` ở đâu để tiến trình nào biết việc tiến trình đó, và con cháu kế thừa được?**
-   - Cất ngay trong tờ hồ sơ tiến trình `struct proc` (`kernel/proc.h`) bằng trường `int trace_mask;`.
-   - Trong `kernel/proc.c`: Khi tạo mới (`allocproc`) gán `= 0`; khi xóa (`freeproc`) gán `= 0`; khi đẻ con (`fork`) chép `np->trace_mask = p->trace_mask;`.
-   - Khi `exec()` chạy thì `struct proc` giữ nguyên nên `trace_mask` tự động còn nguyên!
-3. **Câu hỏi 3: Hàm nào trong Kernel nhận số `mask` từ User rồi cất vào `struct proc`?**
-   - Viết hàm `sys_trace()` trong `kernel/sysproc.c`: gọi `argint(0, &mask)` để lấy số `mask` từ thanh ghi `a0`, rồi gán `myproc()->trace_mask = mask;`, trả về `0`.
-4. **Câu hỏi 4: Chỗ nào trong Kernel kiểm tra bảng công tắc và in log cho MỌI syscall?**
-   - Mọi syscall trong `xv6` đều bắt buộc đi qua **một cửa duy nhất** là hàm `syscall()` trong `kernel/syscall.c`!
-   - Ta chỉ cần đăng ký `sys_trace` vào bảng `syscalls[]`, thêm bảng tên chuỗi `syscall_names[]`, rồi ngay **sau khi** syscall chạy xong và lưu kết quả vào `p->trapframe->a0`, kiểm tra `if((p->trace_mask >> num) & 1)` → gọi `printf(...)`!
+**Mục tiêu đề bài nói bằng tiếng Việt bình dân là:**
+> Khi người dùng gõ `$ trace 32 grep hello README`, chương trình `trace` sẽ nhắn với Kernel: *"Này Kernel, từ giờ hễ tôi (hoặc con cháu tôi) gọi lệnh `read` (mã bit `32`) thì nhớ in kết quả ra màn hình giúp tôi nhé!"*. Sau đó `trace` biến hình thành `grep` để chạy thật. Còn các tiến trình khác (như Shell `sh`) thì **không bị in gì cả**.
+
+Để làm được đúng điều đó, ta sẽ lần lượt gặp **4 bài toán nhỏ**. Giải xong 4 bài toán này là xong trọn vẹn 100% Đồ án 0!
+
+---
+
+#### Mảnh ghép 1: Làm sao bên User có "nút bấm" gọi `trace(32)` để gửi yêu cầu vào Kernel?
+
+* **Vấn đề gặp phải:** `xv6` bản gốc chỉ có sẵn 21 system call (đánh số từ `1` đến `21`), hoàn toàn chưa có `trace`. Nếu bạn cứ thế viết `trace(32);` trong code C bên User, máy tính sẽ báo lỗi ngay vì không biết `trace` là ai, mã dịch vụ số mấy, và làm sao bấm chuông `ecall`.
+* **Cách giải quyết — nối một dây chuyền gồm 4 mắt xích:**
+  1. **Đặt mã số dịch vụ (`kernel/syscall.h`):** Vì số `1..21` đã có chủ, ta đặt thêm `#define SYS_trace 22`. Cả bên User lẫn bên Kernel đều nhìn chung con số `22` này để hiểu ý nhau.
+  2. **Ghi tên hàm vào "thực đơn" User (`user/user.h`):** Thêm dòng `int trace(int);` để trình biên dịch C bên User biết hàm `trace` nhận vào 1 số `int` (`mask`) và trả về 1 số `int`.
+  3. **Tạo đoạn mã Assembly bấm chuông `ecall` (`user/usys.pl`):** Bạn nhớ Chương 2 và 3 chứ? Muốn gọi Kernel thì phải nạp mã `22` vào thanh ghi `a7` rồi chạy `ecall`. Thay vì bắt bạn viết tay bằng Assembly, `xv6` có sẵn file kịch bản `user/usys.pl`. Bạn chỉ cần thêm đúng 1 dòng `entry("trace");`, lúc biên dịch nó tự đẻ ra 3 lệnh Assembly (`li a7, 22; ecall; ret`)!
+  4. **Đưa chương trình `trace` vào ổ đĩa ảo (`Makefile`):** Chương trình `user/trace.c` (đề bài đã tạo sẵn ở nhánh `syscall`) là nơi nhận dòng lệnh `trace 32 grep hello README`, gọi `trace(32)` rồi gọi `exec("grep", ...)`. Ta thêm `$U/_trace\` vào `Makefile` để khi build, máy biên dịch file này và chép vào ổ đĩa ảo `fs.img` của `xv6`. *(Nếu quên bước này, vào `xv6` gõ `trace` sẽ báo không tìm thấy lệnh!)*
+
+---
+
+#### Mảnh ghép 2: Kernel nhận được số `32` rồi thì cất ở đâu, và quản lý nó thế nào?
+
+* **Vấn đề gặp phải:** Sau khi User gọi `trace(32)` xong, phải một lúc sau chương trình `grep` mới chạy và gọi `read()`. Lúc đó Kernel phải **nhớ được** rằng tiến trình này đang bật công tắc `32`! Vậy **cất số `32` vào đâu?**
+  - *Nếu cất vào 1 biến toàn cục chung cho cả hệ điều hành:* **SAI!** Vì khi `PID 3` bật `trace(32)`, cả Shell (`PID 2`) lẫn các tiến trình khác cũng sẽ bị in log theo!
+  - *Giải pháp đúng:* Nhớ Chương 1 không? Mỗi tiến trình đều có một **tờ hồ sơ lý lịch riêng** trong Kernel gọi là **`struct proc`**. Ta cất riêng vào tờ hồ sơ của từng tiến trình!
+* **Cách giải quyết (sửa 2 file):**
+  1. **Thêm 1 ô mới vào tờ hồ sơ (`kernel/proc.h`):** Thêm trường `int trace_mask;` vào bên trong `struct proc`. Từ giờ mỗi tiến trình có bảng 32 công tắc riêng, không ai đụng ai!
+  2. **Chăm sóc ô `trace_mask` ở 4 thời điểm trong đời một tiến trình (`kernel/proc.c`):**
+     - *Lúc mới tạo tiến trình từ kho hồ sơ trống (`allocproc`):* Phải gán `p->trace_mask = 0;` để chắc chắn mặc định tất cả công tắc đều TẮT (không dính số rác cũ).
+     - *Lúc tiến trình chết và bị thu hồi hồ sơ (`freeproc`):* Gán lại `p->trace_mask = 0;` xóa sạch dấu vết trước khi cất tờ hồ sơ về kho.
+     - *Lúc tiến trình Cha đẻ ra tiến trình Con (`fork`):* Vì `fork()` tạo một tờ hồ sơ Con mới tinh (lúc đầu có `trace_mask = 0`), nên ta phải tự tay chép `np->trace_mask = p->trace_mask;` để Con (và Cháu sau này) kế thừa đúng bảng công tắc của Cha!
+     - *Lúc tiến trình đổi sang chạy chương trình khác (`exec`):* **Không cần sửa gì cả!** Vì như Chương 1 đã giải thích, `exec()` chỉ thay "bộ quần áo" (code bên User), còn tờ hồ sơ `struct proc` vẫn giữ nguyên nên `trace_mask` tự động còn nguyên!
+
+---
+
+#### Mảnh ghép 3: Viết hàm "nhân viên tiếp nhận" trong Kernel để đọc số `32` và ghi vào hồ sơ
+
+* **Vấn đề gặp phải:** Khi User gọi `trace(32)` và bấm `ecall`, số `32` đang nằm trong thanh ghi `a0` của User. Ngay khi CPU nhảy vào Kernel, phần cứng và đoạn mã đón khách đã cất toàn bộ 31 thanh ghi của User (gồm cả `a0 = 32`) vào một cái **"tủ giữ đồ"** gắn kèm theo tiến trình gọi là **`trapframe`** *(bạn sẽ học chi tiết cái tủ này ở Chương 9; ngay lúc này chỉ cần nhớ `p->trapframe->a0` chính là chỗ chứa số `32` mà User vừa gửi lên!)*. Bây giờ ta cần viết một hàm trong Kernel để lấy số `32` đó ra và lưu vào `trace_mask`.
+* **Cách giải quyết (`kernel/sysproc.c`):** Viết hàm `sys_trace()` làm đúng 3 việc siêu ngắn gọn:
+  1. **Lấy tham số từ tủ giữ đồ:** Gọi `argint(0, &mask);`. Đây là hàm có sẵn của `xv6`, số `0` nghĩa là *"lấy tham số đầu tiên (từ `a0`) bỏ vào biến `mask`"*. Chạy xong dòng này thì `mask = 32`.
+  2. **Ghi vào hồ sơ tiến trình đang chạy:** Gọi `myproc()->trace_mask = mask;`. Trong đó `myproc()` là hàm có sẵn trả về tờ hồ sơ `struct proc` của chính tiến trình đang chạy trên CPU lúc này.
+  3. **Báo thành công:** `return 0;` để gửi số `0` trả về cho User.
+
+---
+
+#### Mảnh ghép 4: Lắp "máy kiểm tra & in log" ở đâu để theo dõi được TẤT CẢ 22 System Call?
+
+* **Vấn đề gặp phải:** `xv6` có tới 22 system call (`read`, `open`, `fork`, `close`, `exec`...). Chẳng lẽ ta phải chui vào cả 22 hàm khác nhau để dán lệnh `printf` vào từng chỗ sao? Làm thế vừa cực vừa dễ quên!
+* **Điểm thông minh của kiến trúc `xv6`:** Mọi system call từ User bấm `ecall` đi vào Kernel **đều phải đi qua MỘT "quầy lễ tân" duy nhất** là hàm **`syscall()`** nằm trong file **`kernel/syscall.c`**!
+  - Bình thường, quầy lễ tân `syscall()` làm 3 bước:
+    1. Nhìn vào thanh ghi `a7` để biết khách gọi mã dịch vụ số mấy (gọi là `num`, ví dụ `num = 5` là `read`, `num = 22` là `trace`).
+    2. Tra một **danh bạ con trỏ hàm (`syscalls[]`)** để gọi đúng nhân viên xử lý (ví dụ `syscalls[5]()` gọi `sys_read()`, `syscalls[22]()` gọi `sys_trace()`).
+    3. Nhân viên làm xong trả kết quả về, lễ tân cất kết quả đó vào ô **`p->trapframe->a0`** để lát nữa trao lại cho User.
+* **Cách giải quyết — ta chỉ cần lắp thêm đúng 3 thứ ngay tại quầy lễ tân (`kernel/syscall.c`):**
+  1. **Đăng ký `sys_trace` vào danh bạ `syscalls[]` ở vị trí `22`:** Để khi lễ tân thấy `a7 = 22`, lễ tân biết đường gọi hàm `sys_trace()`.
+  2. **Tạo thêm một bảng dịch số ra chữ (`syscall_names[]`):** Vì lễ tân chỉ cầm con số `num = 5`, nhưng đề bài bắt in ra chữ `"read"`, nên ta cần một mảng ánh xạ: ô `5` là `"read"`, ô `22` là `"trace"`...
+  3. **Kiểm tra công tắc & in log ngay SAU khi nhân viên làm xong:**
+     ```c
+     // Dòng có sẵn: gọi hàm xử lý syscall và cất kết quả trả về vào a0
+     p->trapframe->a0 = syscalls[num]();
+
+     // Đoạn ta thêm vào: kiểm tra xem công tắc số 'num' có đang BẬT không
+     if ((p->trace_mask >> num) & 1) {
+       printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num], (int)p->trapframe->a0);
+     }
+     ```
+     *(Hiểu nôm na: Nhân viên vừa làm xong và bỏ kết quả vào `a0`, lễ tân lập tức liếc vào tờ hồ sơ của tiến trình xem công tắc số `num` có đang BẬT không — nếu BẬT thì in ngay `<PID>: syscall <tên> -> <kết_quả>` lên màn hình! Nhờ đặt ở quầy lễ tân chung này, chỉ cần viết đúng 3 dòng code mà theo dõi được hết cả 22 system call!)*
+
+---
+
+#### Tóm gọn 4 mảnh ghép ↔ 8 file sửa (Nhìn một phát nhớ trọn Đồ án 0!)
+
+| Mảnh ghép | Nhiệm vụ chính | Các file cần sửa |
+| :--- | :--- | :--- |
+| **1. Tạo nút bấm bên User** | Đặt mã số `22`, khai báo hàm, sinh lệnh `ecall`, đóng gói lệnh `trace` | `kernel/syscall.h`, `user/user.h`, `user/usys.pl`, `Makefile` |
+| **2. Chỗ cất `mask` trong Kernel** | Thêm ô `trace_mask` vào hồ sơ tiến trình; lo khởi tạo, xóa, kế thừa khi `fork` | `kernel/proc.h`, `kernel/proc.c` |
+| **3. Nhân viên nhận `mask`** | Đọc `mask` từ `a0` bằng `argint(0, &mask)` và lưu vào `myproc()->trace_mask` | `kernel/sysproc.c` |
+| **4. Quầy lễ tân kiểm tra & in log** | Đăng ký `sys_trace`, thêm bảng tên chuỗi, kiểm tra bitmask rồi `printf` | `kernel/syscall.c` |
+
+*(Bây giờ bạn đã thấy rõ bức tranh toàn cảnh rồi — sang Chương 6 và Chương 7 ta sẽ mở từng file trong 8 file này ra soi kỹ từng dòng code nhé!)*
 
 ### 5.2. Sơ đồ luồng chạy 10 bước khi gõ `$ trace 32 grep hello README`
 
