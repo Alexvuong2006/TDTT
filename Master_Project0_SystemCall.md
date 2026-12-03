@@ -321,7 +321,9 @@ Trước khi nhìn vào code thật, hãy tạm quên hết mọi file phức t�
 
 *(Bây giờ bạn đã thấy rõ bức tranh toàn cảnh rồi — sang Chương 6 và Chương 7 ta sẽ mở từng file trong 8 file này ra soi kỹ từng dòng code nhé!)*
 
-### 5.2. Sơ đồ luồng chạy 10 bước khi gõ `$ trace 32 grep hello README`
+### 5.2. Luồng chạy 10 bước quay chậm khi gõ `$ trace 32 grep hello README`
+
+Đầu tiên, hãy nhìn **bản đồ tổng thể 10 bước** dưới đây, rồi đọc ngay phần **giải thích quay chậm từng bước** ở ngay bên dưới (chia thành 3 màn rất dễ hình dung!):
 
 ```mermaid
 flowchart TD
@@ -338,6 +340,82 @@ flowchart TD
 
     S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7 --> S8 --> S9 --> S10
 ```
+
+---
+
+#### Màn 1: Khách hàng gọi `trace(32)` và bước qua cửa vào Kernel (Bước 1 → Bước 5)
+
+* **Bước 1 — Shell (`PID 2`) nhận lệnh và đẻ ra `PID 3`:**
+  - Bạn gõ `$ trace 32 grep hello README` rồi nhấn Enter.
+  - Shell (`PID 2`) không tự chạy lệnh đó (vì chạy xong sẽ mất luôn Shell!). Thay vào đó, Shell gọi `fork()` đẻ ra tiến trình con **`PID 3`**, còn Shell thì ngồi ngủ trong `wait()` chờ con làm xong.
+  - Tiến trình con `PID 3` gọi `exec("trace", ...)` để nạp chương trình `user/trace.c` vào chạy. Lúc này tờ hồ sơ của `PID 3` đang có `trace_mask = 0` (chưa bật công tắc nào).
+
+* **Bước 2 — `user/trace.c` chuẩn bị gọi `trace(32)` (đang ở User Mode):**
+  - Hàm `main()` đọc chữ `"32"` từ dòng lệnh, gọi hàm `atoi("32")` để đổi thành số nguyên `32`, rồi chạy lệnh `trace(32)`.
+  - Theo quy ước RISC-V (Chương 2), ngay trước khi nhảy vào hàm `trace`, trình biên dịch tự động bỏ số **`32`** vào thanh ghi **`a0`**.
+
+* **Bước 3 — `user/usys.S` nạp mã dịch vụ `22` và bấm chuông `ecall` (vẫn ở User Mode):**
+  - CPU nhảy tới đoạn mã Assembly ngắn ngủn của hàm `trace` trong `user/usys.S`:
+    1. `li a7, 22`: Bỏ số **`22`** (`SYS_trace`) vào thanh ghi **`a7`**. Lúc này trên phiếu yêu cầu đã có đủ 2 thông tin: `a7 = 22` (*"tôi muốn dùng dịch vụ `trace`"*), `a0 = 32` (*"tham số là `32`"*).
+    2. **`ecall`**: Bấm chuông gọi Kernel!
+
+* **Bước 4 — Phần cứng CPU & `kernel/trampoline.S` (`uservec`) đón khách vào Kernel:**
+  - Ngay khoảnh khắc `ecall` chạy, phần cứng CPU tự làm liền một mạch: nâng quyền từ **User Mode → Kernel Mode (S-Mode)**, cắm kẹp sách `sepc` tại dòng `ecall`, ghi nguyên nhân `scause = 8` (mã số quy ước cho *"khách vừa bấm `ecall` gọi System Call"*), rồi nhảy vào cửa đón khách tên là **`uservec`** (`kernel/trampoline.S`).
+  - `uservec` mở cái "tủ giữ đồ" **`TRAPFRAME`** của `PID 3` và cất sạch 31 thanh ghi của khách vào đó (vậy trong tủ giờ có **`a0 = 32`** và **`a7 = 22`**!). Xong, nó đổi bản đồ bộ nhớ từ của User sang của Kernel rồi nhảy vào hàm C **`usertrap()`**.
+  - *(Đừng lo nếu bạn thấy `trampoline.S` hơi trừu tượng — Chương 9 sẽ mổ xẻ từng dòng của nó. Ở đây chỉ cần nhớ: Bước 4 là bước "cất 31 thanh ghi User vào tủ và mở cửa vào nhà Kernel"!)*
+
+* **Bước 5 — `kernel/trap.c` (`usertrap()`) phân loại yêu cầu và gọi `syscall()`:**
+  - Hàm `usertrap()` kiểm tra `if(r_scause() == 8)` — thấy đúng số `8` (System Call!).
+  - Nó chạy ngay dòng cực quan trọng: **`p->trapframe->epc += 4;`** (dịch kẹp sách `epc` tiến thêm 4 byte để lát nữa quay về User, CPU sẽ chạy lệnh kế tiếp là `ret`, chứ không bị chạy lại đúng lệnh `ecall` thành vòng lặp vô tận!).
+  - Tiếp theo, `usertrap()` gọi **`syscall()`** (ở dòng 67 của `kernel/trap.c`) để chuyển khách tới quầy lễ tân!
+
+---
+
+#### Màn 2: Kernel bật công tắc `trace_mask = 32` rồi đưa khách về User (Bước 6 → Bước 8)
+
+* **Bước 6 — Quầy lễ tân `syscall()` (`kernel/syscall.c`) gọi đúng nhân viên `sys_trace()`:**
+  - Lễ tân mở tủ nhìn `num = p->trapframe->a7`, thấy số **`22`**.
+  - Kiểm tra số `22` hợp lệ (`1 <= 22 < 23`), lễ tân tra danh bạ `syscalls[22]` → thấy hàm **`sys_trace`** → gọi `sys_trace()`!
+
+* **Bước 7 — Nhân viên `sys_trace()` (`kernel/sysproc.c`) ghi số `32` vào hồ sơ `PID 3`:**
+  - Chạy `argint(0, &mask);` → mở tủ lấy `p->trapframe->a0` (chính là số **`32`**) bỏ vào biến `mask`.
+  - Chạy `myproc()->trace_mask = mask;` → ghi số **`32`** vào ô `trace_mask` trên tờ hồ sơ `struct proc` của `PID 3`! **(Từ giây phút này, công tắc số 5 `read` của `PID 3` đã chính thức BẬT!)**
+  - Chạy `return 0;` trả kết quả thành công về cho quầy lễ tân.
+
+* **Bước 8 — Lễ tân chốt sổ và đưa khách quay về User Space (`usertrapret()` → `sret`):**
+  - Quay về `kernel/syscall.c:168`: Lễ tân ghi kết quả `0` vào tủ **`p->trapframe->a0 = 0`** (ghi đè lên số `32` cũ).
+  - Dòng `169`: Lễ tân kiểm tra `(p->trace_mask >> 22) & 1` tức `(32 >> 22) & 1` → kết quả bằng **`0`** (vì trong số `32`, chỉ có bit `5` bật, bit `22` tắt!) → **không in gì cả**. *(Lưu ý: nếu lúc đầu bạn gõ `trace 2147483647` thì bit `22` cũng đang bật, nên ngay tại bước này nó sẽ in `3: syscall trace -> 0`!)*
+  - `syscall()` xong việc, quay lại dòng `83` của `kernel/trap.c` và gọi **`usertrapret()`**.
+  - `usertrapret()` (cùng `userret` trong `trampoline.S`) đổi bản đồ bộ nhớ về lại của User, mở tủ trả lại đủ 31 thanh ghi (trong đó **`a0 = 0`**!), rồi chạy lệnh **`sret`** hạ từ Kernel Mode về User Mode!
+  - CPU nhảy đúng tới lệnh `ret` trong `user/usys.S`, và lệnh `ret` đưa bạn về lại đúng dòng `17` của `user/trace.c` với kết quả `trace(32) == 0`!
+
+---
+
+#### Màn 3: Biến hình thành `grep` và bắt đầu in log khi gọi `read()` (Bước 9 → Bước 10)
+
+* **Bước 9 — `user/trace.c` gọi `exec("grep", ...)` để biến hình:**
+  - Thấy `trace(32)` trả về `0` (không lỗi), `trace.c` chạy dòng `26`: `exec("grep", ["grep", "hello", "README", 0])`.
+  - Bản thân lệnh `exec` cũng là một System Call (`num = 7`), nên nó lại đi đúng một vòng tròn `ecall → uservec → usertrap → syscall() → sys_exec()`.
+  - Bên trong `exec()`, Kernel xóa sạch bộ nhớ User của `trace.c` và nạp chương trình `grep` vào chạy từ đầu `main()`.
+  - **Điểm kỳ diệu:** Tờ hồ sơ `struct proc` của `PID 3` **vẫn là tờ cũ không bị xóa**, nên ô **`p->trace_mask = 32` vẫn còn y nguyên!** *(Và vì bit `7` của `32` bằng `0`, `syscall()` cũng không in log cho `exec`.)*
+
+* **Bước 10 — `grep` chạy thật và mỗi lần gọi `read()` đều bị in log:**
+  - `grep` bắt đầu chạy trên `PID 3`. Trước tiên nó gọi `open("README")` (`num = 15`, bit `15` trong `32` bằng `0` → không in).
+  - Sau đó, `grep` gọi **`read(3, buf, 1023)`** để đọc file `README`:
+    1. Lại bấm chuông `ecall` (lần này `a7 = 5` là `SYS_read`) → `uservec` → `usertrap` → quầy lễ tân `syscall()`.
+    2. Lễ tân gọi `syscalls[5]()` tức `sys_read()`. Kernel đọc từ ổ đĩa ảo được `1023` byte chép cho `grep`, rồi lễ tân lưu **`p->trapframe->a0 = 1023`**.
+    3. Lễ tân chạy dòng kiểm tra: `(p->trace_mask >> 5) & 1` = `(32 >> 5) & 1` = **`1`** → **TRÚNG RỒI (BẬT)!**
+    4. Lễ tân lập tức gọi `printf` in lên màn hình:
+       ```text
+       3: syscall read -> 1023
+       ```
+    5. Xong, `usertrapret()` → `sret` trả số `1023` về cho `grep`.
+  - `grep` tiếp tục vòng lặp `while` gọi `read()` thêm 3 lần nữa cho đến khi đọc hết file `README` (`966`, `70`, `0`) — lần nào cũng đi đúng vòng tròn trên và in ra đủ 4 dòng log! Cuối cùng `grep` gọi `close(3)` rồi `exit(0)` kết thúc, đánh thức Shell (`PID 2`) hiện lại dấu nhắc `$ `!
+
+> **Tóm gọn Mục 5.2 trong 3 câu để không bao giờ quên:**
+> - **Màn 1–2 (Bước 1–8):** `trace.c` gọi `trace(32)` → đi qua `ecall` vào Kernel → `sys_trace()` ghi số `32` vào hồ sơ `PID 3` → trả `0` về User.
+> - **Màn 3a (Bước 9):** `trace.c` gọi `exec("grep", ...)` → đổi sang chạy `grep` nhưng hồ sơ `PID 3` vẫn giữ nguyên `trace_mask = 32`.
+> - **Màn 3b (Bước 10):** `grep` gọi `read()` → vào `syscall()` chạy `sys_read()` xong → thấy bit `5` đang bật → Kernel in `3: syscall read -> 1023` rồi mới trả về cho `grep`!
 
 ---
 
