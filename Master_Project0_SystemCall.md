@@ -393,29 +393,100 @@ flowchart TD
 
 #### Màn 3: Biến hình thành `grep` và bắt đầu in log khi gọi `read()` (Bước 9 → Bước 10)
 
-* **Bước 9 — `user/trace.c` gọi `exec("grep", ...)` để biến hình:**
-  - Thấy `trace(32)` trả về `0` (không lỗi), `trace.c` chạy dòng `26`: `exec("grep", ["grep", "hello", "README", 0])`.
-  - Bản thân lệnh `exec` cũng là một System Call (`num = 7`), nên nó lại đi đúng một vòng tròn `ecall → uservec → usertrap → syscall() → sys_exec()`.
-  - Bên trong `exec()`, Kernel xóa sạch bộ nhớ User của `trace.c` và nạp chương trình `grep` vào chạy từ đầu `main()`.
-  - **Điểm kỳ diệu:** Tờ hồ sơ `struct proc` của `PID 3` **vẫn là tờ cũ không bị xóa**, nên ô **`p->trace_mask = 32` vẫn còn y nguyên!** *(Và vì bit `7` của `32` bằng `0`, `syscall()` cũng không in log cho `exec`.)*
+Đây là phần nhiều bạn dễ "lơ mơ" nhất: *Tại sao `trace.c` bật công tắc xong, chuyển sang chạy `grep` (một file code khác hẳn), mà mỗi lần `grep` đọc file thì Kernel lại tự động in ra đúng 4 dòng `1023`, `966`, `70`, `0`?* Hãy quay thật chậm từng bước!
 
-* **Bước 10 — `grep` chạy thật và mỗi lần gọi `read()` đều bị in log:**
-  - `grep` bắt đầu chạy trên `PID 3`. Trước tiên nó gọi `open("README")` (`num = 15`, bit `15` trong `32` bằng `0` → không in).
-  - Sau đó, `grep` gọi **`read(3, buf, 1023)`** để đọc file `README`:
-    1. Lại bấm chuông `ecall` (lần này `a7 = 5` là `SYS_read`) → `uservec` → `usertrap` → quầy lễ tân `syscall()`.
-    2. Lễ tân gọi `syscalls[5]()` tức `sys_read()`. Kernel đọc từ ổ đĩa ảo được `1023` byte chép cho `grep`, rồi lễ tân lưu **`p->trapframe->a0 = 1023`**.
-    3. Lễ tân chạy dòng kiểm tra: `(p->trace_mask >> 5) & 1` = `(32 >> 5) & 1` = **`1`** → **TRÚNG RỒI (BẬT)!**
-    4. Lễ tân lập tức gọi `printf` in lên màn hình:
-       ```text
-       3: syscall read -> 1023
-       ```
-    5. Xong, `usertrapret()` → `sret` trả số `1023` về cho `grep`.
-  - `grep` tiếp tục vòng lặp `while` gọi `read()` thêm 3 lần nữa cho đến khi đọc hết file `README` (`966`, `70`, `0`) — lần nào cũng đi đúng vòng tròn trên và in ra đủ 4 dòng log! Cuối cùng `grep` gọi `close(3)` rồi `exit(0)` kết thúc, đánh thức Shell (`PID 2`) hiện lại dấu nhắc `$ `!
+---
+
+* **Bước 9 — `user/trace.c` gọi `exec("grep", ...)` để "thay áo" thành `grep`:**
+  1. **Chuẩn bị lệnh con ở `user/trace.c` (dòng 22–26):**  
+     Sau khi `trace(32)` trả về `0` (thành công), `trace.c` cắt bỏ 2 từ đầu (`"trace"`, `"32"`), gom 3 từ còn lại vào mảng `nargv = ["grep", "hello", "README", 0]`, rồi gọi:
+     ```c
+     exec(nargv[0], nargv);   // tức là exec("grep", ["grep", "hello", "README", 0])
+     ```
+  2. **Đi vào Kernel qua cửa cũ:**  
+     Bản thân `exec` cũng là một System Call! Trình biên dịch đặt `a0 = địa chỉ "grep"`, `a1 = địa chỉ mảng nargv`; `user/usys.S` nạp **`a7 = 7`** (`SYS_exec`) rồi bấm **`ecall`**. CPU lại đi đúng đường `uservec → usertrap → syscall()`. Quầy lễ tân thấy `a7 = 7` nên gọi `syscalls[7]()` tức `sys_exec()` → `exec()` (`kernel/exec.c`).
+  3. **Bên trong `kernel/exec.c`, Kernel làm 4 việc để "thay bộ quần áo":**
+     - Tìm file chương trình `grep` trên ổ đĩa ảo (`namei("grep")`).
+     - Tạo một **cuốn sổ bộ nhớ User mới tinh** (`pagetable` mới) và chép mã máy + dữ liệu của `grep` vào đó.
+     - Dựng một **User Stack mới** và đẩy 3 chuỗi `"grep"`, `"hello"`, `"README"` lên stack đó.
+     - Gắn cuốn sổ mới cho `PID 3`, xóa cuốn sổ cũ của `trace.c`, đặt kẹp sách `p->trapframe->epc = địa chỉ hàm main() của grep`, đặt `p->trapframe->a1 = sp` (trỏ tới mảng `argv`), rồi `return argc` (`= 3`).
+  4. **ĐIỂM MẤU CHỐT CỦA TOÀN BÀI:**  
+     Hãy để ý những thứ `exec()` **KHÔNG HỀ ĐỤNG TỚI** trên tờ hồ sơ `struct proc` của `PID 3`:
+     - `p->pid` **vẫn là `3`** (không tạo người mới!).
+     - `p->ofile[]` **vẫn giữ nguyên** 3 cửa `0` (`stdin`), `1` (`stdout`), `2` (`stderr`).
+     - **`p->trace_mask` vẫn giữ nguyên là `32`!** (Vì `exec()` chỉ thay phần bộ nhớ User, không xóa hay reset tờ hồ sơ `struct proc`!).
+  5. **Quầy lễ tân chốt sổ `exec` và nhảy thẳng vào `grep`:**
+     - `syscall()` ghi kết quả `3` vào `p->trapframe->a0 = 3` (đây chính là tham số `argc = 3` truyền cho hàm `main(int argc, char *argv[])` của `grep`!).
+     - Lễ tân kiểm tra `(32 >> 7) & 1`: số `32` chỉ bật bit `5`, bit `7` bằng `0` → **không in log cho `exec`**.
+     - `usertrapret()` → `sret` trả về User Mode. Vì kẹp sách `epc` đã bị trỏ sang `main()` của `grep`, CPU **không quay về `trace.c` nữa** mà bắt đầu chạy ngay dòng đầu tiên của **`user/grep.c`**!
+
+---
+
+* **Bước 10 — `user/grep.c` chạy thật từng dòng và kích hoạt máy in trong `syscall()`:**
+
+  Bây giờ `PID 3` đang mặc bộ áo `grep`, chạy hàm `main(3, ["grep", "hello", "README"])` trong `user/grep.c` (và đừng quên: trong hồ sơ Kernel, `p->trace_mask` của `PID 3` vẫn đang là **`32`** — tức bit `5` của `read` đang BẬT!):
+
+  * **Bước 10a — `grep` mở file `README` (`user/grep.c:47, 55`):**
+    - Dòng `47`: `pattern = argv[1]` → `pattern = "hello"`.
+    - Dòng `55`: chạy `fd = open("README", O_RDONLY);` → bấm `ecall` với `a7 = 15` (`SYS_open`).
+    - Kernel mở file `README`, thấy cửa `0, 1, 2` đã dùng nên cấp cửa trống nhỏ nhất là **`fd = 3`**.
+    - Lễ tân `syscall()` ghi `p->trapframe->a0 = 3`, kiểm tra `(32 >> 15) & 1` = **`0`** (tắt) → **im lặng không in**, rồi trả `fd = 3` về cho `grep`.
+
+  * **Bước 10b — `grep` vào vòng lặp `while` đọc từng khúc của file `README` (`user/grep.c:8, 17–34`):**  
+    Mở `user/grep.c` bạn sẽ thấy `grep` khai báo một cái giỏ `char buf[1024];` (dòng `8`) và vòng lặp đọc file (dòng `17–18`):
+    ```c
+    m = 0;
+    while((n = read(fd, buf+m, sizeof(buf)-m-1)) > 0){
+    ```
+    *(Giải thích nhanh: `sizeof(buf)` là `1024`, phải trừ `1` để chừa 1 ô cuối cho ký tự kết thúc chuỗi `'\0'`, còn `m` là số byte dư của dòng dở dang từ lần đọc trước. File `README` trong `xv6` dài đúng **`2059` byte**.)*
+
+    Hãy theo dõi **4 lần lặp** của vòng `while` này:
+
+    1. **Lần lặp 1 (`m = 0`):**
+       - `grep` gọi `read(3, buf + 0, 1023)` → `usys.S` nạp **`a7 = 5`** (`SYS_read`), bấm **`ecall`** → `uservec` → `usertrap` → quầy lễ tân `syscall()`.
+       - Lễ tân gọi `syscalls[5]()` (`sys_read`). Kernel đọc `1023` byte đầu của `README` chép vào `buf` của `grep`, rồi trả về `1023`.
+       - Lễ tân ghi **`p->trapframe->a0 = 1023`**.
+       - Lễ tân kiểm tra công tắc số `5`: `(p->trace_mask >> 5) & 1` = `(32 >> 5) & 1` = **`1`** → **TRÚNG RỒI (ĐANG BẬT)!**
+       - Kernel lập tức chạy `printf` in ra màn hình:
+         ```text
+         3: syscall read -> 1023
+         ```
+       - Xong, `usertrapret()` → `sret` trả số `1023` về cho biến `n` của `grep`.
+       - Trong thân vòng `while`, `grep` tách từng dòng có dấu xuống dòng `'\n'` để tìm chữ `"hello"` (không có dòng nào trùng nên không in kết quả tìm kiếm). Cuối khúc 1023 byte còn lẻ ra **57 byte** của một dòng chưa gặp `'\n'`; `grep` dùng `memmove` dời 57 byte đó lên đầu `buf` → sau lần 1, **`m = 57`**.
+
+    2. **Lần lặp 2 (`m = 57`):**
+       - `grep` gọi `read(3, buf + 57, 1024 - 57 - 1)` = `read(3, buf + 57, 966)`.
+       - Lại đi đúng vòng tròn `ecall (a7 = 5)` → `sys_read()` đọc tiếp `966` byte → `syscall()` thấy bit `5` bật → in:
+         ```text
+         3: syscall read -> 966
+         ```
+       - Tổng cộng đến lúc này đã đọc được `1023 + 966 = 1989` byte của file `README`.
+
+    3. **Lần lặp 3:**
+       - `grep` gọi `read()` tiếp, nhưng file `README` (`2059` byte) chỉ còn đúng `2059 - 1989 = 70` byte cuối cùng!
+       - `sys_read()` đọc nốt `70` byte trả về → `syscall()` thấy bit `5` bật → in:
+         ```text
+         3: syscall read -> 70
+         ```
+
+    4. **Lần lặp 4 (Chạm cuối file):**
+       - `grep` chưa biết đã hết file nên vẫn gọi `read()` thêm 1 lần nữa.
+       - `sys_read()` thấy đã chạm đáy file (EOF) nên trả về **`0`**.
+       - `syscall()` vẫn thấy bit `5` bật → in:
+         ```text
+         3: syscall read -> 0
+         ```
+       - `grep` nhận `n = 0`, điều kiện `while(... > 0)` bị sai → **thoát vòng lặp `while`**!
+
+  * **Bước 10c — `grep` đóng file và kết thúc (`user/grep.c:60–62`):**
+    - Dòng `60`: gọi `close(3)` (`a7 = 21`, bit `21` trong `32` là `0` → không in) để đóng file `README`.
+    - Dòng `62`: gọi `exit(0)` (`a7 = 2`). `PID 3` chuyển sang trạng thái `ZOMBIE`, đánh thức cha là **Shell (`PID 2`)** đang ngủ trong `wait(0)`.
+    - Shell (`PID 2`) tỉnh dậy, thu gom xóa sạch hồ sơ `PID 3` (gọi `freeproc()` đặt lại `trace_mask = 0`), rồi in lại dấu nhắc `$ ` chờ bạn gõ lệnh tiếp theo!
 
 > **Tóm gọn Mục 5.2 trong 3 câu để không bao giờ quên:**
 > - **Màn 1–2 (Bước 1–8):** `trace.c` gọi `trace(32)` → đi qua `ecall` vào Kernel → `sys_trace()` ghi số `32` vào hồ sơ `PID 3` → trả `0` về User.
 > - **Màn 3a (Bước 9):** `trace.c` gọi `exec("grep", ...)` → đổi sang chạy `grep` nhưng hồ sơ `PID 3` vẫn giữ nguyên `trace_mask = 32`.
-> - **Màn 3b (Bước 10):** `grep` gọi `read()` → vào `syscall()` chạy `sys_read()` xong → thấy bit `5` đang bật → Kernel in `3: syscall read -> 1023` rồi mới trả về cho `grep`!
+> - **Màn 3b (Bước 10):** `grep` mở `README` (`fd = 3`, không in vì bit 15 tắt) rồi lặp 4 lần gọi `read()` → mỗi lần `sys_read()` xong, `syscall()` thấy bit `5` bật nên in lần lượt `1023`, `966`, `70`, `0` rồi mới trả về cho `grep`!
 
 ---
 
