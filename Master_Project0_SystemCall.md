@@ -808,87 +808,162 @@ Cùng giải mã từng con số một để thầy hỏi dòng nào bạn cũng
 > Đến hết Phần B, bạn đã nắm chắc 8 điểm vấn đáp và hiểu 100% từng dòng code nhóm mình viết. Phần C này mở nắp ca-pô giải thích **những cơ chế tinh túy nhất của Hệ điều hành** nằm phía sau để dù giảng viên hỏi xoáy sâu tới tận phần cứng hay đa lõi CPU, bạn vẫn trả lời đỉnh cao!
 
 <a id="chuong-9"></a>
-## Chương 9: Bộ nhớ ảo Sv39, `TRAMPOLINE`, `TRAPFRAME` & Chuyến đi khứ hồi qua `trampoline.S` / `trap.c`
+## Chương 9: Bộ nhớ ảo, `TRAMPOLINE`, `TRAPFRAME` & Chuyến đi khứ hồi qua `trampoline.S` / `trap.c`
 
-### 9.1. Bộ nhớ ảo (Virtual Memory) & Page Table là gì?
-Tưởng tượng có 2 tiến trình `sh` và `grep` cùng chạy, cả hai đều muốn ghi dữ liệu vào địa chỉ `0x1000`. Nếu cả hai ghi thẳng vào thanh RAM thật ở `0x1000`, chúng sẽ đè nát dữ liệu của nhau!
+> **Đừng sợ chương này!** Nghe tên toàn chữ tiếng Anh khó nhớ (`Sv39`, `TRAMPOLINE`, `TRAPFRAME`, `satp`, `sfence.vma`, `sscratch`...), nhưng thật ra tất cả chỉ xoay quanh **đúng 1 câu chuyện rất đời thường**: *Khi khách hàng (User) bấm chuông `ecall`, làm sao CPU đổi từ "thế giới User" sang "thế giới Kernel" một cách an toàn mà không làm mất dữ liệu của khách và không bị crash?*
+>
+> Ta sẽ bóc tách từng khái niệm **từng cái một**, mỗi cái chỉ 1–2 phút đọc là hiểu ngay!
 
-Để tránh chuyện đó, hệ điều hành dùng **Bộ nhớ ảo**:
-- Mỗi tiến trình được phát một **cuốn sổ dịch địa chỉ riêng** gọi là **Page Table** (`p->pagetable`).
-- Chương trình chỉ thấy **địa chỉ ảo (VA)**; mỗi lần đọc/ghi, phần cứng CPU tự tra cuốn sổ Page Table để đổi sang **địa chỉ thật trên thanh RAM (PA)**.
-- Nhờ 2 cuốn sổ khác nhau, địa chỉ ảo `0x1000` của `sh` trỏ ra ô RAM A, còn `0x1000` của `grep` trỏ ra ô RAM B — cách ly hoàn toàn!
-- **Thanh ghi `satp`:** Giống như **công tắc chọn cuốn sổ** CPU đang cầm. Ở User Mode CPU cầm sổ `p->pagetable`; vào Kernel Mode CPU phải đổi `satp` sang sổ `kernel_pagetable`.
+---
 
-**Cách RISC-V Sv39 chia bộ nhớ (chỉ cần nhớ 3 ý chính):**
-1. RAM được chia thành từng ô vuông đều nhau kích thước **4KB = 4096 byte** (`PGSIZE = 4096`), gọi là 1 **Trang (Page)**.
-2. Để cuốn sổ Page Table không tốn quá nhiều RAM, RISC-V Sv39 tổ chức nó thành **cây mục lục 3 tầng** (`L2 → L1 → L0`, mỗi tầng 9 bit = 512 mục, cộng 12 bit vị trí byte trong trang 4KB; tổng 39 bit địa chỉ ảo, `xv6` giới hạn tối đa `MAXVA = 2^38`).
-3. Mỗi dòng cuối cùng trong sổ gọi là một **PTE** (Page Table Entry, 64-bit), ngoài địa chỉ trang RAM thật nó còn có **5 lá cờ quyền hạn** (`kernel/riscv.h:360-364`):
-   - `PTE_V` (Valid): Trang này có thật không?
-   - `PTE_R`, `PTE_W`, `PTE_X`: Cho phép Đọc, Ghi, Chạy mã máy.
-   - **`PTE_U` (User):** Nếu `PTE_U = 1` thì User Mode được vào; nếu `PTE_U = 0` thì **cấm User Mode**, chỉ Kernel (S-Mode) mới được vào!
+### 9.1. Bộ nhớ ảo (Virtual Memory) & Page Table: Ẩn dụ "Số phòng giả và Cuốn sổ tra phòng"
 
-### 9.2. Hai trang đặc biệt ở đỉnh bộ nhớ User: `TRAMPOLINE` và `TRAPFRAME`
+**Vấn đề ban đầu:**  
+Giả sử `sh` và `grep` đang chạy cùng lúc. Cả hai chương trình đều nói: *"Cho tôi lưu biến `x` vào ô nhớ số `0x1000`!"*. Nếu cả hai cùng ghi thẳng vào ô RAM thật số `0x1000`, `grep` sẽ ghi đè nát dữ liệu của `sh`!
+
+**Giải pháp thông minh của Hệ điều hành:**
+1. **Địa chỉ ảo (VA) vs Địa chỉ vật lý (PA):**  
+   Chương trình không bao giờ được nhìn thấy địa chỉ RAM thật. Nó chỉ làm việc với **địa chỉ ảo (số phòng giả)**, ví dụ `0x1000`.
+2. **Page Table (Cuốn sổ dịch địa chỉ):**  
+   Kernel phát cho **mỗi tiến trình một cuốn sổ dịch địa chỉ riêng** (`p->pagetable`). Mỗi khi CPU đọc/ghi địa chỉ ảo `0x1000`, phần cứng CPU tự lật cuốn sổ ra dịch sang **địa chỉ RAM thật (PA)**:
+   - Sổ của `sh` ghi: `0x1000 → ô RAM thật A`.
+   - Sổ của `grep` ghi: `0x1000 → ô RAM thật B`.
+   - Thế là `sh` và `grep` cứ tưởng mình độc chiếm cả RAM, hoàn toàn **không bao giờ đụng nhau**!
+   - Bản thân Kernel cũng có **1 cuốn sổ riêng** tên là `kernel_pagetable` (dịch sang vùng code của Kernel, ổ đĩa, màn hình).
+3. **Thanh ghi `satp` — "Bàn tay cầm cuốn sổ":**  
+   Tại một thời điểm, CPU chỉ cầm được **1 cuốn sổ duy nhất**. Thanh ghi **`satp`** chính là nơi ghi xem CPU đang cầm cuốn sổ nào:
+   - Lúc chạy User (`grep`) → `satp` cầm sổ của `grep` (`p->pagetable`).
+   - Lúc vào Kernel (`syscall`) → CPU phải **đổi `satp` sang cầm sổ của Kernel** (`kernel_pagetable`).
+
+**Thêm 3 mảnh kiến thức nhỏ về cuốn sổ này (nhớ đúng ý chính, không cần học vẹt công thức):**
+- **Trang nhớ (Page) & Cây 3 tầng Sv39:** Nếu dịch lẻ từng byte thì cuốn sổ sẽ dày hàng tỷ dòng! Nên CPU gom mỗi **4096 byte (4KB = `PGSIZE`)** thành **1 Trang (Page)** rồi dịch theo trang. Kiến trúc RISC-V trong `xv6` dùng chế độ **Sv39**: chia cuốn sổ thành **mục lục 3 cấp** giống mục lục sách (*Tập `L2` → Chương `L1` → Trang `L0`*), dùng tới trang nào mới tạo mục tới đó nên rất tiết kiệm RAM.
+- **Mục PTE & 5 lá cờ quyền hạn (`kernel/riscv.h:360-364`):** Mỗi dòng kết quả trong sổ gọi là **1 PTE** (*Page Table Entry*), ghi 2 thứ: **(1) Vị trí trang RAM thật**, và **(2) 5 biển báo quyền hạn** trước cửa phòng:
+  - `PTE_V` (*Valid*): Trang này có tồn tại không? (Nếu tắt → lỗi ngay!)
+  - `PTE_R`, `PTE_W`, `PTE_X`: Cho phép Đọc (*Read*), Ghi (*Write*), Chạy mã máy (*Execute*).
+  - **`PTE_U` (*User*):** **Biển "Khách hàng được vào"**! Nếu `PTE_U = 1` thì User Mode vào được; nếu **`PTE_U = 0`** thì **CẤM User Mode**, chỉ nhân viên (Kernel / S-Mode) mới được vào — User cố thò tay vào là bị CPU bắn lỗi giết ngay!
+- **TLB & lệnh `sfence.vma zero, zero` ("Xé tờ giấy nháp cũ"):**  
+  Lần nào cũng lật sổ 3 cấp thì chậm, nên trong bụng CPU có **1 tờ giấy nháp nhớ nhanh** gọi là **TLB** (ghi sẵn mấy địa chỉ vừa tra gần nhất).  
+  **Nguy hiểm:** Khi CPU vừa đổi sang cầm cuốn sổ khác (`csrw satp`), **tờ giấy nháp TLB vẫn còn ghi kết quả của cuốn sổ CŨ!** Vì vậy, mỗi khi đổi `satp`, Kernel bắt buộc chạy lệnh **`sfence.vma zero, zero`** để **xé bỏ tờ giấy nháp TLB cũ**, ép CPU tra lại đúng trên cuốn sổ mới!
+
+---
+
+### 9.2. Tại sao phải đẻ ra 2 cái tên lạ hoắc: `TRAPFRAME` và `TRAMPOLINE`?
+
+Hãy tưởng tượng khoảnh khắc chương trình `trace` vừa bấm nút **`ecall`**. Lúc này hệ thống rơi vào một **tình huống cực kỳ oái oăm**:
+- Phần cứng CPU chỉ mới **nâng quyền từ User Mode → Kernel Mode (S-Mode)**, chứ **KHÔNG tự cất 31 thanh ghi của User** và **KHÔNG tự đổi cuốn sổ `satp` sang sổ Kernel**!
+- Nghĩa là ngay giây đầu tiên bước vào Kernel, CPU vẫn đang cầm **cuốn sổ của User** và 31 thanh ghi vẫn đầy dữ liệu quý giá của User (`a0 = 32`, `a7 = 22`, `sp` của User...).
+
+Từ tình huống oái oăm đó, bắt buộc sinh ra **2 vấn đề** — và mỗi vấn đề sinh ra đúng **1 trang nhớ đặc biệt**:
+
+1. **Vấn đề 1 → Sinh ra `TRAPFRAME` ("Tủ giữ đồ của khách"):**  
+   Muốn chạy code C của Kernel (`usertrap`, `syscall`), Kernel sẽ phải dùng các thanh ghi `a0, t0, sp...` → sẽ **xóa nát hết 31 thanh ghi của User**!  
+   → **Giải pháp:** Cấp cho mỗi tiến trình 1 trang nhớ gọi là **`TRAPFRAME`**, giống như **tủ giữ đồ ở cửa ngân hàng** — việc đầu tiên khi vào Kernel là cất sạch 31 thanh ghi của User vào tủ này, lát xong việc mở tủ trả lại nguyên vẹn!
+2. **Vấn đề 2 → Sinh ra `TRAMPOLINE` ("Cây cầu chung tọa độ"):**  
+   Để vào nhà Kernel, CPU phải chạy lệnh đổi sổ `csrw satp` (từ sổ User → sổ Kernel). Hãy tưởng tượng CPU đang đứng ở địa chỉ `X` trên sổ User để chạy lệnh `csrw satp`. Ngay mili-giây sau khi đổi sang sổ Kernel, con trỏ lệnh `PC` sẽ bước tiếp sang lệnh `X + 4`. **Nếu trên sổ Kernel, địa chỉ `X + 4` lại trống trơn hoặc là code khác → CPU hụt chân rơi xuống vực (crash ngay)!**  
+   → **Giải pháp:** Đặt đoạn code chuyển đổi (`kernel/trampoline.S`) lên một trang nhớ tên là **`TRAMPOLINE`**, và gắn nó ở **CÙNG MỘT ĐỊA CHỈ ẢO CAO NHẤT (`MAXVA - 4096`)** trên **CẢ HAI cuốn sổ** (sổ User lẫn sổ Kernel)! Nhìn hình 2 cuốn sổ đặt cạnh nhau là hiểu ngay:
 
 ```text
-Đỉnh cao nhất (MAXVA = 2^38)
-+---------------------------------------------------------+  <-- TRAMPOLINE (MAXVA - 4096)
-| Trang TRAMPOLINE: chứa code trampoline.S (uservec,      |
-| userret). Quyền: R, X (KHÔNG có PTE_U!)                 |
-+---------------------------------------------------------+  <-- TRAPFRAME (TRAMPOLINE - 4096)
-| Trang TRAPFRAME: "tủ giữ đồ" lưu 31 thanh ghi của User  |
-| Quyền: R, W (KHÔNG có PTE_U!)                           |
-+---------------------------------------------------------+
-|          ... vùng trống chưa cấp phát ...               |
-+---------------------------------------------------------+  <-- p->sz
-| User Heap (bộ nhớ động) + User Stack (4KB)              |
-| + Guard Page (PTE_U = 0 để chặn tràn stack)             |
-| + Mã máy (Text) + Dữ liệu (Data/BSS)                    |
-+---------------------------------------------------------+  <-- Địa chỉ 0x0
+      CUỐN SỔ CỦA USER (p->pagetable)                  CUỐN SỔ CỦA KERNEL (kernel_pagetable)
++-----------------------------------------+      +-----------------------------------------+  <-- Đỉnh MAXVA
+| TRAMPOLINE (cây cầu - R, X, KHÔNG PTE_U)| <==> | TRAMPOLINE (CÙNG ĐỊA CHỈ ẢO - R, X)     |  <-- MAXVA - 4096
++-----------------------------------------+      +-----------------------------------------+
+| TRAPFRAME (tủ đồ - R, W, KHÔNG PTE_U)   |      | KSTACK (ngăn xếp Kernel cho 64 tiến trình)|
++-----------------------------------------+      +-----------------------------------------+
+|        ... vùng trống ...               |      | Toàn bộ RAM vật lý 0x80000000..PHYSTOP  |
++-----------------------------------------+      | (code Kernel, struct proc, trapframe...)|
+| Heap + Stack + Guard Page (PTE_U = 0)   |      +-----------------------------------------+
+| Code (Text) + Dữ liệu (Data) của User   |      | Phần cứng: UART0 (màn hình), Disk, PLIC |
++-----------------------------------------+      +-----------------------------------------+  <-- 0x0
 ```
 
-> **Giảng viên giải đáp 2 câu hỏi cực hay:**
-> 1. **Tại sao `TRAMPOLINE` phải nằm ở CÙNG MỘT ĐỊA CHỈ ẢO (`MAXVA - 4096`) trên cả sổ của User lẫn sổ của Kernel?**  
->    Hãy coi trang `TRAMPOLINE` là **cây cầu** nối bờ User sang bờ Kernel. Khi CPU đang đứng giữa cây cầu và chạy lệnh đổi sổ `csrw satp, t1`, con trỏ lệnh `PC` sẽ bước tiếp sang lệnh ngay kế tiếp trên cầu. Nếu tọa độ cây cầu trên 2 cuốn sổ khác nhau, bước chân tiếp theo CPU sẽ hụt chân rơi xuống vực (crash ngay)! Map nó ở cùng một tọa độ trên cả 2 sổ giúp việc đổi sổ diễn ra êm ru!
-> 2. **Tại sao cả `TRAMPOLINE` và `TRAPFRAME` KHÔNG bật `PTE_U`?**  
->    Để lúc chạy ở User Mode, chương trình không thể tự mở tủ `TRAPFRAME` ra gian lận. Còn lúc bấm `ecall`, phần cứng đã **nâng CPU lên S-Mode NGAY LẬP TỨC** trước khi chạy `uservec`, nên CPU đang ở S-Mode được quyền mở tủ `TRAPFRAME` một cách hợp pháp dù vẫn đang cầm sổ User!
+> **Câu hỏi cực hay thầy rất thích hỏi:** *"Ủa, cả `TRAMPOLINE` lẫn `TRAPFRAME` nằm trong cuốn sổ User mà sao lại KHÔNG bật cờ `PTE_U`? Thế thì làm sao dùng được?"*  
+> **Trả lời siêu dễ hiểu:**
+> - Khi chương trình đang chạy bình thường ở **User Mode**, vì `PTE_U = 0` nên User **bị khóa cửa**, tuyệt đối không thể tự mở tủ `TRAPFRAME` sửa gian lận hay nhảy bậy vào `TRAMPOLINE`.
+> - Còn ngay khi User bấm **`ecall`**, phần cứng CPU đã **nâng quyền lên S-Mode (Kernel Mode) TRƯỚC** rồi mới chạy dòng đầu tiên của `TRAMPOLINE`! Ở S-Mode, CPU có quyền nhân viên nên mở được cả `TRAMPOLINE` lẫn `TRAPFRAME` dù lúc đó vẫn đang cầm cuốn sổ của User!
 
-### 9.3. Giải phẫu từng bước chuyến đi khứ hồi: `ecall` → `uservec` → `usertrap` → `syscall` → `usertrapret` → `userret` → `sret`
+---
 
-**Chiều đi vào Kernel:**
-1. **Ngay khi `ecall` kích hoạt (Phần cứng CPU làm nguyên tử 4 việc):**
-   - Lưu địa chỉ lệnh `ecall` vào thanh ghi CSR **`sepc`** (cắm kẹp sách!).
-   - Lưu chế độ trước đó (`0` = User) vào bit `SPP` của **`sstatus`**, rồi tắt ngắt (`SIE = 0`).
-   - Ghi mã nguyên nhân **`scause = 8`** (System Call từ U-Mode).
-   - Nâng CPU lên **S-Mode** và nhảy tới địa chỉ trong **`stvec`** (là **`uservec`** ở `kernel/trampoline.S:22`).
-2. **Bên trong `uservec` (`kernel/trampoline.S:22-98`):**
-   - **Bước cất đồ vào tủ `TRAPFRAME`:** Muốn mở tủ `TRAPFRAME` (`li a0, TRAPFRAME`) thì phải mượn tay `a0`. Nhưng tay `a0` lại đang cầm số `mask = 32` của khách! Nên `uservec` đặt tạm `a0` lên **khay phụ `sscratch`** (`csrw sscratch, a0`), dùng `a0` cất 30 thanh ghi kia vào tủ trước, cuối cùng mới lấy từ `sscratch` cất nốt vào ngăn `112(a0)` (`p->trapframe->a0`).
-   - **Bước đổi công cụ sang của Kernel:** Đọc từ ngăn 1 của `TRAPFRAME` (offset `0..32`) để nạp **Kernel Stack** (`sp`), ID lõi CPU (`tp`), địa chỉ hàm `usertrap` (`t0`), và bản đồ Kernel (`kernel_satp` vào `t1`).
-   - **Bước đổi sổ & Xé giấy nháp TLB:**
-     ```asm
-     sfence.vma zero, zero   # Chờ mọi lệnh lưu thanh ghi ở trên xong hẳn trên sổ User
-     csrw satp, t1           # Đổi sang Kernel Page Table!
-     sfence.vma zero, zero   # Xóa sạch bộ nhớ đệm dịch địa chỉ cũ (TLB)!
-     jr t0                   # Nhảy vào hàm C usertrap()
-     ```
-     *(Ghi nhớ: **TLB** là tờ giấy nháp giúp CPU nhớ nhanh kết quả tra Page Table. Vừa đổi sổ mới thì bắt buộc phải gọi `sfence.vma` để xé tờ giấy nháp cũ đi!)*
-3. **Bên trong `usertrap()` (`kernel/trap.c:37-84`):**
-   - Kiểm tra `(r_sstatus() & SSTATUS_SPP) == 0` (đảm bảo đúng từ U-Mode vào).
-   - `w_stvec((uint64)kernelvec);` — Từ giờ đang đứng trong Kernel rồi, nên nếu có ngắt đồng hồ hay ổ đĩa thì phải nhảy vào `kernelvec` chứ không được nhảy vào `uservec`!
-   - `p->trapframe->epc = r_sepc();` — Cất kẹp sách vào tủ.
-   - Thấy `r_scause() == 8` (đúng là System Call):
-     - **`p->trapframe->epc += 4;`** — **Dịch kẹp sách qua khỏi lệnh `ecall` (dài 4 byte)**! Nếu quên cộng 4, lúc `sret` quay về sẽ chạy lại đúng lệnh `ecall` và lặp vô tận!
-     - **`intr_on();`** — Bật lại ngắt (sau khi đã đọc xong `sepc`/`scause`) để hệ thống không bị đơ nếu syscall chạy lâu.
-     - **`syscall();`** — Chạy `sys_trace()` và kiểm tra in log!
-   - Xong gọi **`usertrapret()`**.
+### 9.3. Làm quen 5 thanh ghi điều khiển (CSR) trước khi đi qua cầu
 
-**Chiều quay về User:**
-4. **Bên trong `usertrapret()` (`kernel/trap.c:90-130`):**
-   - `intr_off();` — Tắt ngắt vì sắp đổi `stvec` về lại `uservec`.
-   - `w_stvec(trampoline_uservec);` — Cài lại chuông đón khách cho lần syscall sau.
-   - Ghi lại `kernel_satp`, `kernel_sp`, `kernel_trap`, và **`kernel_hartid = r_tp()`** *(cập nhật lại ID lõi CPU phòng trường hợp tiến trình vừa bị lập lịch chuyển sang lõi CPU khác!)*.
-   - Sửa `sstatus`: xóa `SPP = 0` (để `sret` hạ xuống U-Mode) và bật `SPIE = 1` (để `sret` tự bật lại ngắt ở U-Mode).
-   - `w_sepc(p->trapframe->epc);` — Cắm lại kẹp sách vào lệnh kế tiếp (`ret` trong `usys.S`, hoặc `main` của `grep`).
-   - Nhảy vào **`userret(satp)`** (`kernel/trampoline.S:101-151`): Đổi `satp` về sổ User (kẹp 2 lệnh `sfence.vma`), mở tủ trả lại 30 thanh ghi cũ rồi cuối cùng trả **`a0` (đã chứa kết quả trả về!)**, chạy **`sret`** về User Space!
+Ngoài 32 thanh ghi thông thường (`a0..a7`, `sp`, `ra`...), CPU RISC-V có 5 "bảng điều khiển riêng của nhân viên" (gọi là **CSR**) dùng riêng cho việc ra/vào Kernel. Chỉ cần liếc qua 5 dòng này là đọc mục 9.4 nhẹ như lông hồng:
+
+| Tên CSR | Ví von dễ nhớ | Vai trò chính xác |
+| :--- | :--- | :--- |
+| **`stvec`** | **Bảng chỉ đường khi có chuông** | Ghi địa chỉ hàm CPU phải nhảy tới khi có trap (đang ở User thì trỏ tới **`uservec`**; đang ở Kernel thì trỏ tới **`kernelvec`**) |
+| **`sepc`** | **Cái kẹp sách** | Phần cứng tự lưu địa chỉ dòng lệnh `ecall` vào đây; khi chạy `sret`, CPU nhảy về đúng địa chỉ ghi trong này |
+| **`scause`** | **Tờ giấy ghi lý do bấm chuông** | Phần cứng tự ghi nguyên nhân trap vào đây: số **`8`** nghĩa là *"User vừa bấm `ecall` gọi System Call"* |
+| **`sstatus`** | **Bảng 2 bóng đèn trạng thái** | Đèn **`SPP`**: nhớ mode trước đó (`0` = User, `1` = Kernel). Đèn **`SIE` / `SPIE`**: bật/tắt ngắt phần cứng |
+| **`sscratch`** | **Cái khay trống để đồ tạm** | 1 ô nhớ trống cho `uservec` đặt tạm thanh ghi `a0` trong lúc đi tìm chìa khóa mở tủ `TRAPFRAME` |
+
+---
+
+### 9.4. Chuyến đi khứ hồi quay chậm: `ecall` → `uservec` → `usertrap` → `syscall` → `usertrapret` → `userret` → `sret`
+
+```mermaid
+flowchart TD
+    T1["1. User chạy lệnh ecall<br>Phần cứng tự nâng S-Mode, ghi sepc, scause=8<br>Nhảy tới stvec (uservec trên cầu TRAMPOLINE)"]
+    T2["2. uservec (kernel/trampoline.S)<br>Cất tạm a0 vào sscratch → cất 31 thanh ghi vào tủ TRAPFRAME<br>Nạp kernel_sp, kernel_hartid → đổi satp sang sổ Kernel + sfence.vma<br>Nhảy vào hàm C usertrap()"]
+    T3["3. usertrap() (kernel/trap.c)<br>Đổi stvec = kernelvec → lưu sepc vào epc<br>Thấy scause == 8 → tăng epc += 4 → bật ngắt intr_on()<br>Gọi quầy lễ tân syscall()"]
+    T4["4. syscall() (kernel/syscall.c)<br>Chạy sys_trace() / sys_read(), ghi kết quả vào trapframe.a0<br>Kiểm tra trace_mask → in log nếu công tắc bật"]
+    T5["5. usertrapret() (kernel/trap.c)<br>Tắt ngắt intr_off() → đổi stvec = uservec<br>Cài SPP=0, SPIE=1, sepc=epc → nhảy tới userret"]
+    T6["6. userret (kernel/trampoline.S)<br>Đổi satp về sổ User + sfence.vma<br>Mở tủ TRAPFRAME trả lại 31 thanh ghi (với a0 = kết quả mới)<br>Chạy sret → hạ về User Mode!"]
+
+    T1 --> T2 --> T3 --> T4 --> T5 --> T6
+```
+
+Bây giờ ta đọc quay chậm **từng chặng một** để hiểu **TẠI SAO** tác giả `xv6` phải viết từng dòng như vậy:
+
+#### Chặng 1 — Phần cứng CPU phản ứng ngay khi `ecall` nổ (4 việc tự động)
+1. Cắm kẹp sách: lưu địa chỉ lệnh `ecall` vào **`sepc`**.
+2. Gạt đèn **`sstatus`**: ghi `SPP = 0` (nhớ rằng khách đi từ User vào) và tắt ngắt (`SIE = 0`).
+3. Ghi lý do: **`scause = 8`** (System Call từ User Mode).
+4. Nâng quyền lên **S-Mode** và nhảy tới địa chỉ trong `stvec` → chính là nhãn **`uservec`** trong `kernel/trampoline.S:22`!
+
+#### Chặng 2 — Trên cầu `TRAMPOLINE`: `uservec` (`kernel/trampoline.S:22–98`) cất đồ & đổi sổ
+1. **Tại sao phải mượn khay phụ `sscratch`?**  
+   Để cất 31 thanh ghi vào tủ `TRAPFRAME`, `uservec` cần mượn 1 thanh ghi làm tay cầm giữ địa chỉ tủ (`li a0, TRAPFRAME`). Nhưng tay `a0` lại đang cầm tham số `mask = 32` của User! Nếu ghi đè luôn thì mất `32`!  
+   → `uservec` khéo léo đặt tạm `a0` lên khay `sscratch` (`csrw sscratch, a0`), dùng `a0` cất 30 thanh ghi kia vào tủ trước, rồi cuối cùng mới lấy lại số `32` từ `sscratch` cất nốt vào ngăn `112(a0)` (`p->trapframe->a0`).
+2. **Đổi dụng cụ sang của Kernel:**  
+   Trong ngăn đầu của tủ `TRAPFRAME` (offset `0..32`), Kernel đã ghi sẵn 4 thông tin từ lần trước. `uservec` lấy ra nạp ngay:
+   - `sp = kernel_sp` (chuyển sang dùng **Kernel Stack** an toàn, không dùng stack của User nữa).
+   - `tp = kernel_hartid` (khôi phục số thứ tự lõi CPU để hàm `cpuid()` hoạt động đúng).
+   - `t0 = usertrap` (địa chỉ hàm C sắp nhảy vào), `t1 = kernel_satp` (cuốn sổ của Kernel).
+3. **Đổi cuốn sổ & Xé giấy nháp TLB:**
+   ```asm
+   sfence.vma zero, zero   # Chờ mọi lệnh lưu 31 thanh ghi ở trên xong hẳn trên sổ User
+   csrw satp, t1           # Đổi tay sang cầm cuốn sổ của Kernel!
+   sfence.vma zero, zero   # Xé tờ giấy nháp TLB cũ để khỏi dịch nhầm địa chỉ!
+   jr t0                   # Nhảy vào hàm C usertrap()
+   ```
+   *(Nhờ đang đứng trên cây cầu `TRAMPOLINE` có cùng địa chỉ ảo ở cả 2 sổ, nên lệnh `sfence.vma` và `jr t0` chạy êm ru không bị crash!)*
+
+#### Chặng 3 — Trong nhà Kernel: `usertrap()` (`kernel/trap.c:37–84`)
+1. `if((r_sstatus() & SSTATUS_SPP) != 0) panic(...)`: Kiểm tra đèn `SPP == 0` để chắc chắn trap đến từ User Mode.
+2. `w_stvec((uint64)kernelvec);`: Đổi bảng chỉ đường sang `kernelvec`! *(Vì từ giờ đang đứng trong Kernel rồi, nếu có ngắt đồng hồ hay ổ đĩa nhảy vào thì phải xử lý bằng `kernelvec`, không được vào `uservec`!)*
+3. `p->trapframe->epc = r_sepc();`: Cất kẹp sách `sepc` vào tủ (kẻo lát nữa bật ngắt sẽ bị ghi đè mất).
+4. `if(r_scause() == 8)`: Kiểm tra lý do — đúng số `8` là System Call!
+   - **`p->trapframe->epc += 4;`**: **Dịch kẹp sách tiến thêm 4 byte** (bỏ qua lệnh `ecall`). Nếu quên cộng 4, lúc `sret` quay về CPU sẽ chạy lại đúng lệnh `ecall` → lặp vô tận!
+   - **`intr_on();`**: Bật lại ngắt (vì đã đọc xong `sepc` và `scause` an toàn rồi) để nếu syscall chạy lâu (như đọc ổ đĩa) thì đồng hồ và các thiết bị khác vẫn hoạt động bình thường.
+   - **`syscall();`**: Gọi quầy lễ tân `kernel/syscall.c` — chạy `sys_trace()` / `sys_read()`, ghi kết quả vào `p->trapframe->a0`, kiểm tra `trace_mask` để `printf`!
+5. Xong xuôi, dòng `83` gọi **`usertrapret()`** để đưa khách về!
+
+#### Chặng 4 — Đưa khách về User: `usertrapret()` (`kernel/trap.c:90–130`) → `userret` (`trampoline.S:101–151`) → `sret`
+1. `intr_off();`: **Tắt ngắt tạm thời!** Vì ngay dòng sau ta sắp đổi `stvec` về `uservec`; nếu lỡ có ngắt ập tới khi vẫn đang ở trong Kernel mà `stvec` trỏ tới `uservec` thì hệ thống sẽ vỡ ngay!
+2. `w_stvec(trampoline_uservec);`: Cài lại chuông đón khách ở `uservec` cho lần `ecall` sau.
+3. Điền lại 4 thứ vào ngăn đầu tủ `TRAPFRAME`: `kernel_satp`, `kernel_sp`, `kernel_trap`, và **`kernel_hartid = r_tp()`** *(cập nhật lại ID lõi CPU phòng trường hợp tiến trình vừa bị lập lịch chuyển sang chạy ở lõi CPU khác!)*.
+4. Chỉnh 2 bóng đèn của `sstatus`: xóa **`SPP = 0`** (*báo `sret` hạ xuống User Mode*) và bật **`SPIE = 1`** (*báo `sret` tự bật lại ngắt đúng lúc hạ về User Mode*).
+5. `w_sepc(p->trapframe->epc);`: Cắm lại kẹp sách vào lệnh kế tiếp (`ret` trong `usys.S`, hoặc `main()` của `grep` nếu vừa `exec()`).
+6. Gọi **`userret(user_satp)`** trên cầu `TRAMPOLINE`:
+   - Đổi `satp` về cuốn sổ của User (`sfence.vma` → `csrw satp, a0` → `sfence.vma`).
+   - Mở tủ `TRAPFRAME`, trả lại 30 thanh ghi cũ cho User, và cuối cùng trả **`a0` (lúc này đã chứa giá trị trả về mới của syscall!)**.
+   - Chạy **`sret`**: Phần cứng CPU tự động hạ quyền **S-Mode → U-Mode**, bật lại ngắt, và nhảy thẳng về địa chỉ trong `sepc`!
+
+> **Tóm tắt toàn bộ Chương 9 trong 5 câu ngắn gọn để nhớ suốt đời:**
+> 1. **Page Table** là cuốn sổ dịch địa chỉ ảo → thật riêng của mỗi tiến trình; **`satp`** là bàn tay chọn cuốn sổ; **`sfence.vma`** là lệnh xé tờ giấy nháp TLB cũ khi đổi sổ.
+> 2. **`TRAPFRAME`** là tủ giữ 31 thanh ghi của User khi vào Kernel; **`TRAMPOLINE`** là cây cầu nằm ở cùng 1 địa chỉ ảo trên cả 2 cuốn sổ để CPU đổi `satp` không bị hụt chân.
+> 3. Cả 2 trang đều đặt **`PTE_U = 0`** để khóa User Mode, nhưng khi bấm `ecall` CPU đã lên S-Mode nên vẫn mở được hợp pháp.
+> 4. Vào Kernel: `ecall` → `uservec` (mượn `sscratch` cất `a0`, cất 31 thanh ghi vào tủ, đổi `satp`) → `usertrap` (`stvec = kernelvec`, `scause == 8`, **`epc += 4`**, `intr_on()`, gọi `syscall()`).
+> 5. Về User: `usertrapret` (`intr_off()`, `stvec = uservec`, `SPP = 0`, `SPIE = 1`, `sepc = epc`) → `userret` (đổi `satp` về User, trả 31 thanh ghi với `a0` là kết quả mới, chạy **`sret`**).
 
 ---
 
