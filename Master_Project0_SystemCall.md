@@ -69,14 +69,22 @@ Trong hệ điều hành họ Unix (Linux, macOS, `xv6`), mọi chương trình 
 
 1. **`fork()` — Nhân bản vô tính:**
    - Khi tiến trình A (gọi là **Cha**) gọi `fork()`, Kernel tạo ra một tiến trình B (gọi là **Con**) **giống hệt Cha** (copy toàn bộ bộ nhớ, biến, file đang mở, vị trí dòng code đang chạy dở).
-   - Sau khi `fork()` xong, cả Cha lẫn Con cùng chạy tiếp từ dòng ngay sau `fork()`. Làm sao phân biệt ai là Cha, ai là Con?
-     - Ở **tiến trình Cha**, `fork()` trả về **`PID` của Con** (số dương, ví dụ `4`).
-     - Ở **tiến trình Con**, `fork()` trả về **`0`**.
-     - Nếu máy đã đủ 64 tiến trình (hết chỗ), `fork()` thất bại và trả về **`-1`**.
+   - Sau khi `fork()` xong, cả Cha lẫn Con cùng chạy tiếp từ dòng ngay sau `fork()`. Làm sao đoạn code biết mình đang chạy ở Cha hay ở Con? Nhờ **giá trị trả về** của `fork()`:
+     ```c
+     int pid = fork();
+     if (pid == 0) {
+       // Đoạn này CHỈ chạy ở tiến trình CON (vì Con nhận pid = 0)
+     } else if (pid > 0) {
+       // Đoạn này CHỈ chạy ở tiến trình CHA (vì Cha nhận PID thật của Con, ví dụ 4)
+     } else {
+       // pid == -1: Lỗi! Máy đã đầy 64 tiến trình, không đẻ thêm được nữa
+     }
+     ```
 2. **`exec(tên_chương_trình, mảng_đối_số)` — Thay bộ quần áo mới:**
    - Lệnh `exec()` **KHÔNG tạo tiến trình mới**! Nó lấy chính tiến trình hiện tại, xóa sạch code/dữ liệu cũ trong RAM của tiến trình đó, rồi nạp code của chương trình mới vào chạy từ đầu hàm `main()`.
    - **HIỂU CỰC KỸ ĐIỂM NÀY:** Hãy coi tiến trình là **một con người**, còn chương trình đang chạy là **bộ quần áo** người đó mặc. `exec()` chỉ **thay quần áo mới**, còn con người đó vẫn giữ nguyên **số CCCD (`PID`)** và giữ nguyên **tờ hồ sơ `struct proc`** trong Kernel!
    - Nếu `exec()` thành công, nó không bao giờ quay lại dòng code cũ nữa (vì code cũ bị xóa thay bằng code mới rồi!). Chỉ khi lỗi (như gõ sai tên lệnh không tồn tại) nó mới trả về `-1`.
+   - **Tại sao Shell lại luôn ghép `fork()` + `exec()`?** Vì nếu Shell tự gọi `exec("grep")` luôn, chương trình Shell sẽ bị thay thế bằng `grep` và biến mất vĩnh viễn! Nên Shell phải `fork()` đẻ ra 1 đứa Con, rồi để đứa Con đó `exec("grep")`, còn Shell (Cha) vẫn sống khỏe mạnh chờ Con xong!
 3. **`exit(mã_thoát)` và `wait()` — Kết thúc và dọn dẹp:**
    - Khi chạy xong, tiến trình gọi `exit(0)`. Nó đóng hết file, đổi trạng thái sang **`ZOMBIE`** (đã chết nhưng vẫn giữ tờ hồ sơ lại chờ Cha đọc mã thoát) và rời khỏi CPU **vĩnh viễn** (`exit()` không bao giờ `return`!).
    - Tiến trình Cha gọi `wait()` để chờ Con chết, đọc mã thoát của Con rồi xóa trắng tờ hồ sơ của Con để tái sử dụng cho tiến trình tương lai.
@@ -109,8 +117,13 @@ Trong 32 thanh ghi của RISC-V, để hiểu Đồ án 0 bạn chỉ cần thu�
 | **`PC`** | Program Counter | **Cái kẹp sách** — luôn trỏ tới địa chỉ dòng lệnh máy mà CPU đang chạy. Xong 1 lệnh (dài 4 byte), `PC` tự nhảy `+ 4` sang lệnh tiếp theo. |
 | **`a0` đến `a5`** | Argument registers | **Ô truyền tham số** — Khi hàm A gọi hàm B (ví dụ `trace(32)`), đối số thứ nhất (`32`) được bỏ vào **`a0`**, đối số thứ hai vào `a1`... Khi hàm B chạy xong, **kết quả trả về** cũng được đặt lại vào **`a0`**! |
 | **`a7`** | Argument 7 / Syscall number | **Ô ghi mã dịch vụ System Call** — Trước khi nhờ Kernel làm việc, User bắt buộc phải ghi mã số của System Call vào `a7` (ví dụ `22` cho `trace`, `5` cho `read`). |
-| **`sp`** | Stack Pointer | **Con trỏ ngăn xếp** — Trỏ tới đỉnh vùng nhớ Stack chứa các biến cục bộ của hàm. |
-| **`ra`** | Return Address | **Địa chỉ đường về** — Lưu địa chỉ dòng lệnh cần quay về sau khi một hàm chạy xong. |
+| **`sp`** | Stack Pointer | **Con trỏ ngăn xếp** — Mỗi khi vào 1 hàm C, các biến cục bộ (như `int i;`, `int mask;`) được xếp chồng lên 1 vùng nhớ gọi là **Stack** (như chồng đĩa). `sp` luôn chỉ vào cái đĩa trên cùng. |
+| **`ra`** | Return Address | **Địa chỉ đường về** — Giống như lúc bạn đang đọc trang 10 thì nhảy sang trang 50 tra từ điển: `ra` ghi nhớ *"lát tra xong nhớ quay lại trang 10!"*. |
+
+> **Ví dụ siêu nhanh về `a0` và `ra`:** Khi `main()` ở dòng 17 gọi `int kq = trace(32);`:
+> 1. Trình biên dịch bỏ số `32` vào **`a0`**, ghi địa chỉ dòng 18 vào **`ra`**, rồi nhảy vào hàm `trace`.
+> 2. Hàm `trace` làm xong, bỏ kết quả `0` đè vào lại **`a0`**, rồi chạy lệnh `ret` (nhảy về địa chỉ trong **`ra`** là dòng 18).
+> 3. Dòng 18 lấy số `0` từ **`a0`** gán vào biến `kq`! (Đó là lý do **`a0` vừa truyền tham số vào, vừa nhận kết quả về**!).
 
 *(Ngoài 32 thanh ghi thông thường này, CPU còn có vài thanh ghi điều khiển đặc biệt gọi là **CSR** mà chỉ Kernel mới được đụng tới — ta sẽ làm quen từ từ ở Chương 9.)*
 
@@ -745,18 +758,22 @@ syscall(void)
   }
 }
 ```
-> **Giảng viên giải thích 5 điểm "ăn điểm tuyệt đối" ở file này:**
-> 1. **`extern` và `static`:** `extern` báo với trình biên dịch rằng `sys_trace` nằm ở file khác (`sysproc.c`), Linker sẽ nối lại sau. `static` giữ cho 2 mảng `syscalls[]` và `syscall_names[]` chỉ dùng riêng trong file `syscall.c`.
-> 2. **Cú pháp `[SYS_trace] sys_trace`:** Là **Designated Initializer** (C99) — đặt phần tử vào đúng chỉ số `22` bất kể thứ tự viết, không bao giờ sợ lệch index.
-> 3. **Dòng `if(num > 0 && num < NELEM(syscalls) && syscalls[num])`:**
->    - `NELEM(syscalls)` (định nghĩa ở `kernel/defs.h:189`: `sizeof(x)/sizeof((x)[0])`) tính ra `23` (chỉ số `0..22`).
->    - Dòng này chặn mọi kẻ gian cố tình nhét số bậy (`0`, `-1`, `999`) vào `a7` để làm sập Kernel! Nếu không hợp lệ, nó nhảy xuống nhánh `else`, in `unknown sys call` và trả về `-1`.
+> **Giảng viên giải thích 5 điểm "ăn điểm tuyệt đối" ở file này (giải thích cả cú pháp C khó nhìn):**
+> 1. **`extern` và `static` là gì?**
+>    - **`extern uint64 sys_trace(void);`**: Hãy tưởng tượng bạn đang viết bài văn ở tờ giấy `syscall.c`, bạn muốn nhắc tới một hàm tên `sys_trace` nhưng hàm đó lại được viết ở tờ giấy khác (`sysproc.c`). Ghi chữ `extern` ở đầu giống như ghi chú cho trình biên dịch: *"Hàm này có tồn tại thật nhưng nằm ở file khác, đừng báo lỗi nhé, lát nữa bước ghép file (Linker) sẽ tự nối lại!"*.
+>    - **`static`** trước `syscalls[]` và `syscall_names[]`: Ngược lại với `extern`, chữ `static` khóa 2 mảng này chỉ dùng **riêng tư trong nội bộ file `syscall.c`**, không cho file khác đụng vào tránh trùng tên.
+> 2. **Đọc hiểu dòng kỳ quái `static uint64 (*syscalls[])(void)` và `[SYS_trace] sys_trace`:**
+>    - Nhiều bạn thấy dấu `*`, `()`, `[]` rối mắt — thật ra nó siêu đơn giản! Bình thường bạn có mảng số nguyên `int a[]`, còn ở đây `syscalls[]` là **một mảng chứa địa chỉ các hàm (mảng con trỏ hàm)**, trong đó mỗi hàm đều nhận `(void)` và trả về `uint64`. Nhờ vậy, khi muốn gọi hàm số `22`, ta chỉ cần viết gọn lỏn `syscalls[22]()` là máy tự nhảy vào chạy `sys_trace()`!
+>    - Cú pháp **`[SYS_trace] sys_trace`** (gọi là *Designated Initializer* của chuẩn C99) nghĩa là: *"Bỏ hàm `sys_trace` vào đúng ô số `22` của mảng!"*. Viết chỉ đích danh số ô như vậy sẽ không bao giờ bị lệch vị trí dù sau này có thêm/xóa dòng nào!
+> 3. **Dòng `if(num > 0 && num < NELEM(syscalls) && syscalls[num])` dùng để làm gì?**
+>    - `NELEM(syscalls)` (định nghĩa ở `kernel/defs.h:189`: `sizeof(x)/sizeof((x)[0])`) là công thức đếm số ô của mảng — ở đây mảng có chỉ số `0..22` nên tổng cộng `23` ô (`NELEM == 23`).
+>    - Dòng `if` này giống **bác bảo vệ kiểm tra vé**: nếu một chương trình lỗi hoặc kẻ gian cố tình nhét số bậy (`0`, `-1`, `999`) vào `a7` rồi bấm `ecall`, bác bảo vệ chặn lại ngay, nhảy xuống nhánh `else` in `unknown sys call` và trả về `-1`, tuyệt đối không đọc vượt ra ngoài mảng gây sập Kernel!
 > 4. **Tại sao `if((p->trace_mask >> num) & 1)` phải đặt SAU `p->trapframe->a0 = syscalls[num]()`?**
->    - Phải chạy xong `syscalls[num]()` mới có **giá trị trả về** nằm trong `p->trapframe->a0` để in! (Nếu đặt lên trước, `a0` lúc đó đang là đối số đầu vào!).
+>    - Phải chạy xong `syscalls[num]()` mới có **giá trị trả về** nằm trong `p->trapframe->a0` để in! (Nếu đặt lên trước, `a0` lúc đó đang là đối số đầu vào chứ chưa phải kết quả!).
 >    - Hơn nữa, riêng với `trace(2147483647)`, phải chạy xong `sys_trace()` thì `p->trace_mask` mới được cập nhật từ `0` thành `2147483647`, nhờ đó nó mới tự in được dòng `3: syscall trace -> 0`!
-> 5. **Tại sao phải ép kiểu `(int)p->trapframe->a0`?**
->    - `p->trapframe->a0` là kiểu `uint64` (64-bit **không dấu**), còn `%d` cần kiểu `int` (32-bit **có dấu**).
->    - Không ép kiểu thì GCC bật `-Wall -Werror` sẽ **báo lỗi biên dịch ngay**; đồng thời ép sang `(int)` giúp in đúng số âm `-1` khi syscall thất bại (ví dụ `fork -> -1`), thay vì in số dương khổng lồ `18446744073709551615`!
+> 5. **Tại sao bắt buộc phải ép kiểu `(int)p->trapframe->a0` trong `printf`?**
+>    - Kiểu của `p->trapframe->a0` là `uint64` (số 64-bit **KHÔNG dấu**, chỉ hiểu số dương từ `0` trở lên), còn `%d` trong `printf` yêu cầu kiểu `int` (số 32-bit **CÓ dấu**, có cả số âm).
+>    - Nếu **không ép kiểu**: Thứ nhất, trình biên dịch GCC bật cờ kiểm tra gắt `-Wall -Werror` sẽ **báo lỗi biên dịch ngay** không cho chạy! Thứ hai, khi một syscall bị lỗi và trả về `-1` (như `fork()` lúc đầy 64 tiến trình), trong máy tính số `-1` ở dạng nhị phân 64-bit là toàn bộ 64 số `1` (`0xFFFFFFFFFFFFFFFF`). Nếu hiểu theo không dấu nó biến thành con số khổng lồ `18446744073709551615`! Ép sang `(int)` sẽ cắt lấy 32 bit thấp và hiểu theo số có dấu (số bù 2) → in ra đúng **`-1`**!
 
 ---
 
@@ -785,18 +802,17 @@ Cùng giải mã từng con số một để thầy hỏi dòng nào bạn cũng
    - Ta truyền 3 từ `["grep", "hello", "README"]` → `argc = 3` → **`syscall exec -> 3`**!
 4. **BẪY #2 — Tại sao `syscall open -> 3`?**
    - Cửa `0` (`stdin`), `1` (`stdout`), `2` (`stderr`) đã bị `init` mở sẵn cho `console`, nên cửa trống nhỏ nhất cấp cho file `README` là **`3`**.
-5. **BẪY #3 — Tại sao `read` ra chính xác `1023`, `966`, `70`, `0` (sao không phải `1024`)?**
+5. **BẪY #3 — Tại sao `read` ra `1023`, rồi giảm dần, cuối cùng `0` (sao không phải `1024`)?**
    - Mở `user/grep.c:8,18`:
      ```c
      char buf[1024];
      ...
      while((n = read(fd, buf+m, sizeof(buf)-m-1)) > 0)
      ```
-   - `grep` có bộ đệm `1024` byte nhưng luôn **chừa 1 byte cuối** cho ký tự kết thúc chuỗi `'\0'`. File `README` dài `2059` byte:
-     - **Lần 1 (`m = 0`):** Đọc tối đa `1024 - 0 - 1 = 1023` byte → trả về **`1023`**. Sau khi in/duyệt các dòng có `'\n'`, còn dư **57 byte** của dòng cuối chưa gặp `'\n'`, `grep` đẩy 57 byte đó lên đầu `buf` (`m = 57`).
-     - **Lần 2 (`m = 57`):** Chỗ trống còn lại là `1024 - 57 - 1 = 966` byte → đọc đủ **`966`** (tổng đã đọc `1023 + 966 = 1989` byte).
-     - **Lần 3:** File chỉ còn `2059 - 1989 = 70` byte cuối → đọc được **`70`**.
-     - **Lần 4:** Hết file (EOF) → `read` trả về **`0`**, dừng vòng lặp.
+   - `grep` có giỏ `1024` byte nhưng luôn **chừa 1 byte cuối** cho ký tự `'\0'`, đồng thời sau mỗi lần đọc, phần đuôi bị cắt ngang giữa dòng (chưa gặp `'\n'`) dài `m` byte sẽ được đẩy về đầu giỏ (`m -= p - buf; memmove(buf, p, m);`). Nên lần đọc kế tiếp chỉ đọc tối đa `1024 - m - 1` byte!
+   - **Lưu ý thực tế cực chuẩn giữa đề PDF 2023 và repo 2024:**
+     - **Trên ví dụ trong đề PDF (bản `README` năm 2023 dài `2059` byte):** Lần 1 đọc `1023` (cắt ngang dư `m = 57` byte) → Lần 2 đọc `1024 - 57 - 1 = 966` → Lần 3 đọc nốt `70` byte cuối → Lần 4 gặp EOF trả `0`.
+     - **Trên file `README` thật trong repo `xv6-labs-2024` của bạn (dài `2292` byte):** Lần 1 đọc `1023` (cắt ngang đúng chuỗi `"Shivam Handa, ... jaichenhengj"` dài `m = 52` byte) → Lần 2 đọc `1024 - 52 - 1 = 971` (dư `m = 62` byte) → Lần 3 đọc nốt `298` byte cuối → Lần 4 gặp EOF trả `0`! *(Đó là lý do bài chấm tự động `grade-lab-syscall` dùng `\d+` thay vì khóa cứng con số!)*
 6. **`syscall close -> 0`:** `grep` đóng file `fd = 3`, thành công trả về `0`.
 7. **BẪY #4 — Bit `SYS_exit` (số 2) đang BẬT trong `2147483647`, tại sao KHÔNG CÓ dòng `3: syscall exit -> 0`?**
    - Xem `kernel/sysproc.c:10-16`: `sys_exit()` gọi `exit(n)`. Hàm `exit(n)` chuyển tiến trình thành `ZOMBIE` rồi gọi `sched()` rời CPU vĩnh viễn — **KHÔNG BAO GIỜ `return` quay về hàm `syscall()`**! Vì vậy dòng `if((p->trace_mask >> num) & 1) printf(...)` nằm sau `syscalls[num]()` không bao giờ chạy tới được với `exit`!
@@ -970,68 +986,175 @@ Bây giờ ta đọc quay chậm **từng chặng một** để hiểu **TẠI S
 <a id="chuong-10"></a>
 ## Chương 10: Từ lúc bật máy tới Shell, `swtch.S`, Bí mật `forkret()`, `copyin`/`copyout`, Spinlock & Build
 
-### 10.1. Chuỗi khởi động máy tính (Boot Sequence: `entry.S` → `start.c` → `main.c`)
+> **Cách đọc chương này:** Chương 10 gom **6 mảnh ghép còn lại** của Hệ điều hành `xv6` để bạn nhìn thấy trọn vẹn bức tranh cả môn học. Đừng vội đọc lướt — mỗi mục dưới đây là một **câu chuyện nhỏ độc lập** dài 1 phút, đọc xong mục nào chắc nịch mục đó!
+
+---
+
+### 10.1. Chuyện gì xảy ra từ giây đầu tiên bấm nút nguồn (`0x80000000`) cho tới lúc thấy dấu nhắc `$ `?
+
+Khi bạn gõ `make qemu`, máy tính ảo vừa bật điện lên còn **trống trơn**: chưa có bộ nhớ ảo, chưa có tiến trình, thậm chí chưa có Stack để chạy hàm C! `xv6` khởi động qua đúng **4 chặng nối tiếp nhau**:
 
 ```mermaid
 flowchart TD
-    B1["Chặng 1: kernel/entry.S (0x80000000 - Machine Mode)<br>Mỗi lõi CPU tự lấy 1 stack riêng 4KB từ stack0<br>Gọi hàm C start()"]
-    B2["Chặng 2: kernel/start.c (Machine Mode → Supervisor Mode)<br>Ủy quyền mọi lỗi và ngắt (gồm ecall!) xuống S-Mode<br>Lưu số thứ tự lõi CPU (hartid) vào thanh ghi tp<br>Chạy lệnh mret để hạ xuống S-Mode và nhảy vào main()"]
-    B3["Chặng 3: kernel/main.c (Supervisor Mode)<br>Khởi tạo RAM (kinit), Bộ nhớ ảo (kvminit), Bảng 64 tiến trình (procinit)<br>Tạo tiến trình User đầu tiên (userinit → PID 1)<br>Chạy vòng lặp lập lịch vô tận scheduler()"]
-    B4["Chặng 4: PID 1 (init) → PID 2 (sh) → PID 3 (trace)<br>init mở console thành fd 0, 1, 2 rồi fork() ra sh (PID 2)<br>sh chờ bạn gõ lệnh, rồi fork() ra PID 3 chạy trace"]
+    B1["Chặng 1: kernel/entry.S (địa chỉ 0x80000000 - Machine Mode)<br>Mỗi lõi CPU tự lấy 1 ngăn xếp tạm 4KB từ stack0 để chạy được code C<br>Nhảy vào hàm start()"]
+    B2["Chặng 2: kernel/start.c (Machine Mode → Supervisor Mode)<br>Ủy quyền mọi lỗi và ngắt (gồm cả ecall!) xuống S-Mode<br>Cất số thứ tự lõi CPU (hartid) vào thanh ghi tp<br>Chạy lệnh mret để hạ xuống S-Mode và nhảy vào main()"]
+    B3["Chặng 3: kernel/main.c (Supervisor Mode)<br>Khởi tạo kho RAM (kinit), Sổ địa chỉ Kernel (kvminit), Bảng 64 tiến trình (procinit)<br>Tạo tiến trình User đầu tiên (userinit → PID 1)<br>Vào vòng lặp chia ca vô tận scheduler()"]
+    B4["Chặng 4: PID 1 (init) → PID 2 (sh) → PID 3 (trace)<br>init mở console thành cửa 0, 1, 2 rồi fork() ra sh (PID 2)<br>sh chờ bạn gõ lệnh, rồi fork() ra PID 3 chạy trace"]
 
     B1 --> B2 --> B3 --> B4
 ```
 
-> **2 dòng cực quan trọng trong `kernel/start.c`:**
-> - `w_medeleg(0xffff);` (`start.c:31`): Ủy quyền tất cả ngoại lệ (gồm `ecall` từ U-Mode!) từ Machine Mode xuống Supervisor Mode. Không có dòng này thì `ecall` không bao giờ vào được `uservec`!
-> - `w_tp(r_mhartid());` (`start.c:44-45`): Chép số thứ tự lõi CPU vào thanh ghi `tp` để sau này ở S-Mode hàm `cpuid()` (`kernel/proc.c:65`) chỉ việc đọc `r_tp()`.
+> **Giảng viên giải thích 3 điều dễ gây lú nhất trong sơ đồ trên:**
+> 1. **Machine Mode (M-Mode) là gì?** Ngoài Khách hàng (User Mode) và Nhân viên (Supervisor Mode = Kernel), chip RISC-V còn có chế độ **Giám đốc cao nhất (M-Mode)**. Lúc máy vừa bật điện, CPU luôn bắt đầu ở M-Mode (`entry.S` và `start.c`), làm vài thủ tục bàn giao quyền lực trong vài mili-giây rồi chạy lệnh `mret` hạ xuống S-Mode cho Kernel làm việc luôn.
+> 2. **Tại sao dòng `w_medeleg(0xffff);` ở `kernel/start.c:31` lại sống còn với Đồ án 0?**  
+>    Mặc định khi bật máy, mọi lỗi và lệnh `ecall` đều bay thẳng lên phòng Giám đốc (M-Mode). Lệnh `w_medeleg(0xffff)` nghĩa là Giám đốc ký giấy **ủy quyền toàn bộ ngoại lệ (bao gồm `ecall` từ User!) xuống cho Nhân viên (S-Mode)** xử lý. Nếu không có dòng này, bấm `ecall` sẽ không bao giờ nhảy vào `uservec` của `xv6`!
+> 3. **Tại sao phải chép `hartid` vào thanh ghi `tp` (`kernel/start.c:44-45`)?**  
+>    Máy tính có nhiều lõi CPU (lõi `0`, lõi `1`, lõi `2`...). Chỉ ở M-Mode phần cứng mới cho đọc số thứ tự lõi (`mhartid`); xuống S-Mode thì bị cấm đọc! Nên trước khi rời M-Mode, `start.c` khéo léo ghi số thứ tự lõi vào thanh ghi đa dụng `tp`. Nhờ đó về sau ở S-Mode, hàm `cpuid()` (`kernel/proc.c:65`) chỉ cần liếc thanh ghi `tp` là biết ngay mình đang chạy trên lõi CPU số mấy!
 
-### 10.2. Vòng đời 6 trạng thái của tiến trình & So sánh `trapframe` vs `context` (`swtch.S`)
+---
+
+### 10.2. Bộ lập lịch `scheduler()`, 6 trạng thái tiến trình & Tại sao có cả `trapframe` lẫn `context` (`swtch.S`)?
+
+**Đặt vấn đề dễ hiểu:**  
+Máy tính của bạn chỉ có vài lõi CPU (ví dụ 1–3 lõi), nhưng lại chạy tới hàng chục tiến trình cùng lúc (`init`, `sh`, `trace`, `usertests`...). Làm sao 1 lõi CPU chạy được nhiều tiến trình cùng lúc?
+
+**Câu trả lời:** Kernel có một **ông trọng tài chia ca** tên là **`scheduler()`** (`kernel/proc.c:451`). Cứ mỗi khoảng 0.1 giây (khi đồng hồ gõ 1 tiếng ngắt timer), hoặc khi 1 tiến trình đang phải ngồi chờ đọc ổ đĩa / chờ con chết (`wait`), tiến trình đó tạm nhường CPU lại cho ông trọng tài `scheduler()`, để ông chọn một tiến trình khác đang rảnh (`RUNNABLE`) lên chạy tiếp! Vì CPU đổi ca siêu nhanh (chục lần mỗi giây), mắt người nhìn vào tưởng tất cả đang chạy song song!
+
+Nhìn vào **6 trạng thái sống** của một tờ hồ sơ `struct proc`:
 
 ```mermaid
 flowchart LR
     UNUSED["UNUSED<br>(Hồ sơ trống)"] -->|"allocproc()"| USED["USED<br>(Đang khởi tạo)"]
-    USED -->|"fork() xong"| RUNNABLE["RUNNABLE<br>(Chờ tới lượt CPU)"]
-    RUNNABLE -->|"scheduler() chọn"| RUNNING["RUNNING<br>(Đang chạy trên CPU)"]
-    RUNNING -->|"Hết lượt (yield)"| RUNNABLE
-    RUNNING -->|"Chờ I/O / wait (sleep)"| SLEEPING["SLEEPING<br>(Đang ngủ)"]
-    SLEEPING -->|"Có dữ liệu (wakeup)"| RUNNABLE
-    RUNNING -->|"exit()"| ZOMBIE["ZOMBIE<br>(Đã chết, chờ cha gom)"]
+    USED -->|"fork() xong"| RUNNABLE["RUNNABLE<br>(Xếp hàng chờ CPU)"]
+    RUNNABLE -->|"scheduler() gọi lên chạy"| RUNNING["RUNNING<br>(Đang chạy trên CPU)"]
+    RUNNING -->|"Hết ca làm (yield)"| RUNNABLE
+    RUNNING -->|"Ngủ chờ ổ đĩa / wait (sleep)"| SLEEPING["SLEEPING<br>(Đang ngủ)"]
+    SLEEPING -->|"Có dữ liệu đánh thức (wakeup)"| RUNNABLE
+    RUNNING -->|"Gọi exit()"| ZOMBIE["ZOMBIE<br>(Đã chết, chờ cha gom)"]
     ZOMBIE -->|"Cha gọi wait() → freeproc()"| UNUSED
 ```
 
-- **Tại sao tiến trình cần TẬN 2 cấu trúc lưu thanh ghi là `trapframe` và `context`?**
-  - **`trapframe` (lưu 31 thanh ghi):** Dùng khi chuyển **User Mode ↔ Kernel Mode**. Vì ngắt đồng hồ có thể cắt ngang User bất kỳ lúc nào khi User đang dùng dở mọi thanh ghi, nên bắt buộc cứu hết cả 31 thanh ghi.
-  - **`context` trong `kernel/swtch.S` (chỉ lưu 14 thanh ghi `ra, sp, s0..s11`):** Dùng khi chuyển **Luồng Kernel của Tiến trình ↔ Bộ lập lịch `scheduler()`** thông qua lời gọi hàm C tường minh `swtch(&old, &new)`. Theo luật gọi hàm RISC-V (ABI), các thanh ghi tạm `t0..t6, a0..a7` là *caller-saved* (trình biên dịch đã tự lo trước khi gọi `swtch`), nên `swtch.S` chỉ cần lưu đúng 14 thanh ghi *callee-saved* là đủ!
+#### Câu hỏi kinh điển: Tại sao mỗi tiến trình có TẬN HAI chỗ cất thanh ghi là `trapframe` và `context` (`swtch.S`)?
 
-### 10.3. BẪY #5 — Bí mật `forkret()`: Tại sao trong `trace 2 usertests forkforkfork`, tiến trình CON không in `4: syscall fork -> 0`?
-1. Khi **Cha (PID 3)** gọi `fork()`, hàm `allocproc()` tạo ra **Con (PID 4)** và cài địa chỉ chạy đầu tiên của Con là hàm **`forkret`**: `np->context.ra = (uint64)forkret;` (`kernel/proc.c:146`).
-2. `fork()` đặt `np->trapframe->a0 = 0`, copy `np->trace_mask = p->trace_mask` (`= 2`), rồi trả về **`4`** cho Cha.
-3. **Cha (PID 3)** quay về hàm `syscall()` → gán `a0 = 4` → thấy bit `1` bật → **Cha in `3: syscall fork -> 4`**.
-4. **Con (PID 4)** khi lần đầu được `scheduler()` chọn chạy: `swtch()` nhảy thẳng vào hàm **`forkret()`** (`kernel/proc.c:530`), mà `forkret()` chỉ nhả khóa `np->lock` rồi gọi thẳng **`usertrapret()`** → `sret` về User Space (nhận `a0 = 0`).
-5. **Kết luận:** Con lúc mới sinh ra **KHÔNG đi qua hàm `syscall()`**, nên nó không in `4: syscall fork -> 0`. Chỉ từ lúc Con tự bấm `ecall` gọi `fork()` để đẻ ra PID 5 thì Con mới đi qua `syscall()` và in `4: syscall fork -> 5`!
+Hãy phân biệt bằng **2 tình huống đời thực khác hẳn nhau**:
 
-### 10.4. Truyền dữ liệu User ↔ Kernel (`argint` vs `copyin`/`copyout`)
-- Kernel đang cầm **Kernel Page Table**, nên **tuyệt đối không được đọc thẳng con trỏ từ User** (vừa sai bảng phân trang, vừa nguy hiểm nếu kẻ gian truyền địa chỉ của Kernel).
-- Khi tham số là **số nguyên thường** nằm sẵn trong thanh ghi `a0..a5`: dùng **`argint(n, &val)`** (như `sys_trace` dùng `argint(0, &mask)`).
-- Khi tham số là **con trỏ tới chuỗi hoặc struct ở User**: dùng `argaddr()` kết hợp **`copyin()` / `copyinstr()` / `copyout()`** (`kernel/vm.c:387-487`), các hàm này tự tra sổ User Page Table qua `walkaddr()` và kiểm tra cờ `PTE_V`, `PTE_U` (và `PTE_W` với `copyout`) trước khi copy an toàn.
+| Tiêu chí | `struct trapframe` (trong `trampoline.S`) | `struct context` (trong `swtch.S`) |
+| :--- | :--- | :--- |
+| **Ai đổi sang ai?** | **Khách hàng (User Mode) ↔ Nhân viên (Kernel Mode)** | **Nhân viên đang xử lý cho tiến trình A ↔ Ông trọng tài `scheduler()`** (cả 2 đều ở trong Kernel Mode!) |
+| **Đổi như thế nào?** | Đổi **BẤT NGỜ** (ví dụ đồng hồ gõ ngắt cắt ngang đúng lúc khách đang tính toán dở trên đủ thứ thanh ghi!) | Đổi **CHỦ ĐỘNG CÓ HẸN TRƯỚC** bằng một lời gọi hàm C bình thường: `swtch(&old, &new)`! |
+| **Cần cất bao nhiêu thanh ghi?** | Bắt buộc cất sạch **TẤT CẢ 31 thanh ghi** (bỏ sót 1 cái là khách bị mất dữ liệu ngay!). | Chỉ cần cất đúng **14 thanh ghi** (`ra, sp, s0..s11`)! |
+| **Tại sao `context` chỉ cần 14 thanh ghi?** | — | Vì theo quy ước lập trình C trên RISC-V, khi hàm A chủ động gọi hàm B (`swtch`), các thanh ghi nháp tạm (`t0..t6`, `a0..a7`) gọi là **caller-saved** (hàm A tự biết sau lời gọi hàm chúng có thể bị đổi nên tự cất trước nếu cần). Hàm B (`swtch.S`) chỉ có trách nhiệm giữ nguyên 14 thanh ghi cố định gọi là **callee-saved** (`ra, sp, s0..s11`)! |
 
-### 10.5. Đồng bộ đa lõi (Spinlock), Chứng minh `trace_mask` an toàn & Kernel `printf`
-- **Spinlock (`kernel/spinlock.c`):** Giống **1 chiếc chìa khóa phòng duy nhất** cho nhiều lõi CPU dùng chung dữ liệu.
-  - `acquire(&lk)` gồm 3 bước: (1) `push_off()` tắt ngắt để tránh **Self-Deadlock** (đang cầm khóa mà bị ngắt cắt ngang rồi ngắt đòi chính khóa đó → đứng đợi chính mình mãi mãi!); (2) Vòng lặp lệnh nguyên tử RISC-V **`amoswap.w.aq`** (đọc và khóa thành `1` trong đúng 1 bước phần cứng không thể xen ngang); (3) `__sync_synchronize()` (lệnh `fence` cấm CPU đảo thứ tự lệnh đọc/ghi).
-  - `release(&lk)` làm ngược lại và gọi `pop_off()`. Cặp `push_off()`/`pop_off()` dùng biến đếm `mycpu()->noff` để hỗ trợ giữ nhiều khóa lồng nhau (chỉ bật lại ngắt khi trả hết mọi khóa: `noff == 0 && intena == 1`).
-- **Tại sao `myproc()` (`kernel/proc.c:83`) phải bọc trong `push_off()` / `pop_off()`?** Để ngăn ngắt đồng hồ chuyển tiến trình sang lõi CPU khác ngay giữa lúc vừa đọc `cpuid()` xong và chuẩn bị tra `cpus[id].proc`.
-- **Tại sao `p->trace_mask` KHÔNG cần `acquire(&p->lock)`?**
-  - Khi chạy `sys_trace()` hoặc `syscall()`, chỉ duy nhất 1 CPU chạy tiến trình đó tự đọc/ghi `trace_mask`.
-  - Lúc tạo (`allocproc`), hủy (`freeproc`), nhân bản (`fork`), khóa `p->lock` (hoặc `np->lock`) vốn đang được giữ sẵn và `np` chưa `RUNNABLE`. ⇒ **An toàn tuyệt đối trên đa lõi!**
-- **Tại sao 2 CPU cùng gọi `printf` in log trace không bị trộn chữ cái?** Vì Kernel `printf` (`kernel/printf.c:71-72`) tự động giữ spinlock `pr.lock` trọn vẹn cho cả chuỗi format `"%d: syscall %s -> %d\n"` trước khi nhả khóa.
+---
 
-### 10.6. Quy trình Build (`Makefile`) & Git Patch
-1. `perl user/usys.pl > user/usys.S` → biên dịch thành `usys.o` → gom vào thư viện `ULIB`.
-2. Biên dịch `user/trace.c` → `trace.o` → nối với `ULIB` bằng `ld -T user/user.ld` thành file thực thi ELF `user/_trace`.
-3. `mkfs/mkfs` đọc danh sách `UPROGS` (đã có `$U/_trace`) và đóng gói thành ảnh ổ đĩa `fs.img`.
-4. Biên dịch toàn bộ `kernel/*.c, *.S` nối theo `kernel/kernel.ld` (đặt `_entry` tại `0x80000000` và kiểm tra `trampsec` đúng 1 trang 4KB) thành `kernel/kernel`.
-5. **LF vs CRLF & `make clean`:** Chuẩn hóa xuống dòng về `LF` (`git config core.autocrlf false`) để file `git diff > *.patch` chỉ chứa đúng 8 file thay đổi sạch sẽ; chạy `make clean` trước khi nén `.zip` để xóa hết file `.o`, `.asm`, `fs.img`, `kernel` cho gọn nhẹ.
+### 10.3. BẪY #5 KINH ĐIỂN — Bí mật `forkret()`: Tại sao trong `trace 2 usertests forkforkfork`, tiến trình CON không in `4: syscall fork -> 0`?
+
+Đây là câu hỏi **đánh rớt rất nhiều bạn** khi vấn đáp, nhưng nhìn sơ đồ 2 con đường dưới đây bạn sẽ cười òa vì nó quá rõ ràng!
+
+Giả sử **Cha (`PID 3`, đang có `trace_mask = 2`)** gọi `fork()` để đẻ ra **Con (`PID 4`)**. Hãy nhìn **2 con đường hoàn toàn khác nhau** của Cha và Con:
+
+```text
+ĐƯỜNG ĐI CỦA CHA (PID 3):
+  ecall(fork) → usertrap() → syscall() → sys_fork() → fork() trả về 4
+                                 |
+                                 v
+                       QUAY LẠI HÀM syscall()!
+                       Ghi p->trapframe->a0 = 4
+                       Kiểm tra (2 >> 1) & 1 == 1 → IN RA: "3: syscall fork -> 4"
+                       → usertrapret() → sret → về User (nhận 4)
+
+ĐƯỜNG ĐI CỦA CON (PID 4) LÚC MỚI CHÀO ĐỜI:
+  (Trong fork(), allocproc() cài sẵn: np->context.ra = forkret;
+   và fork() đặt sẵn: np->trapframe->a0 = 0; np->trace_mask = 2;)
+                                 |
+                                 v
+  scheduler() chọn PID 4 → swtch() nhảy thẳng vào forkret()
+                                 |
+                                 v
+                       forkret() nhả khóa rồi gọi thẳng usertrapret() → sret → về User (nhận 0)
+                       (KHÔNG HỀ ĐI QUA HÀM syscall()!)
+```
+
+> **Chốt lại 1 câu ghi điểm 10:**
+> - **Tiến trình Cha (`PID 3`)** quay lại qua hàm **`syscall()`** nên nó đi qua dòng `if((p->trace_mask >> num) & 1) printf(...)` và in **`3: syscall fork -> 4`**.
+> - **Tiến trình Con (`PID 4`)** lúc mới sinh ra đi theo **"cửa riêng" `scheduler() → swtch() → forkret() → usertrapret()`** — hoàn toàn **bỏ qua hàm `syscall()`** nên nó **KHÔNG in `4: syscall fork -> 0`**!
+> - Nhưng ngay sau khi Con đã sống ở User Space, nếu chính **Con (`PID 4`)** tự gọi `fork()` để đẻ ra Cháu (`PID 5`), thì lần này Con tự bấm `ecall` → đi qua `syscall()` → và in ra **`4: syscall fork -> 5`** bình thường (vì Con đã kế thừa `trace_mask = 2` từ Cha!).
+
+---
+
+### 10.4. Truyền dữ liệu qua biên giới User ↔ Kernel: Khi nào dùng `argint()`, khi nào phải dùng `copyin()` / `copyout()`?
+
+Hãy so sánh **2 loại tham số** mà User gửi lên cho Kernel:
+
+1. **Loại 1 — Gửi một CON SỐ đơn giản (như `trace(32)`):**
+   - Số `32` nhỏ xíu, nhét gọn lỏn vào thanh ghi `a0` (và được `uservec` cất vào tủ `p->trapframe->a0`).
+   - Nên hàm `sys_trace()` chỉ cần gọi **`argint(0, &mask)`** (`kernel/syscall.c:57`) để mở tủ lấy thẳng con số `32` ra là xong!
+2. **Loại 2 — Gửi một CHUỖI CHỮ hoặc STRUCT dài (như `open("README", O_RDONLY)`):**
+   - Một thanh ghi chỉ rộng 8 byte, không thể nhét cả chuỗi `"README"` hay cả một `struct stat` vào thanh ghi được!
+   - Do đó User chỉ đặt **địa chỉ ảo (con trỏ)** nơi đang chứa chữ `"README"` trong RAM User (ví dụ `0x2000`) vào thanh ghi `a0`.
+   - **TẠI SAO Kernel KHÔNG ĐƯỢC đọc thẳng `*0x2000` bằng con trỏ C thông thường?** Có 2 lý do chết người:
+     1. *Lệch cuốn sổ:* Kernel đang cầm **cuốn sổ Kernel (`kernel_pagetable`)**, còn `0x2000` là địa chỉ trên **cuốn sổ User (`p->pagetable`)** — đọc thẳng sẽ đọc nhầm rác hoặc crash!
+     2. *Lỗ hổng bảo mật:* Hacker bên User có thể cố tình lừa gửi con trỏ trỏ vào vùng bí mật của Kernel (`0x80000000`)!
+   - **Giải pháp an toàn (`kernel/vm.c:387–487`):** Kernel dùng `argaddr()` để lấy địa chỉ `0x2000`, rồi dùng bộ ba hàm **`copyin()`** (copy từ User → Kernel), **`copyinstr()`** (copy chuỗi kết thúc `'\0'` từ User → Kernel), hoặc **`copyout()`** (copy từ Kernel → User). Ba hàm này tự lật **cuốn sổ của User** (`walkaddr()`), kiểm tra kỹ xem trang đó có tồn tại (`PTE_V`) và có biển `PTE_U` của khách không (riêng `copyout` còn kiểm tra `PTE_W` cấm ghi đè lên code của User!) rồi mới copy từng byte an toàn!
+
+> **Liên hệ Đồ án 0:** Thầy hỏi *"Tại sao `sys_trace()` của em không dùng `copyin`/`copyout`?"* → Bạn trả lời gọn bâng: *"Dạ vì `trace(int mask)` chỉ truyền duy nhất 1 số nguyên `int` nằm sẵn trong thanh ghi `a0`, không truyền con trỏ vùng nhớ User, nên chỉ cần `argint(0, &mask)` là đủ!"*
+
+---
+
+### 10.5. Đồng bộ đa lõi (Spinlock), Chứng minh `trace_mask` an toàn & Tại sao `printf` không bị trộn chữ?
+
+Tách thành **4 chuyện nhỏ siêu dễ hiểu**:
+
+#### Chuyện 1: Tại sao máy nhiều lõi CPU lại cần Khóa quay (Spinlock)?
+Tưởng tượng máy có 2 lõi CPU cùng gọi `allocpid()` để cấp số `PID` mới cùng một tích tắc:
+- Cả lõi 0 lẫn lõi 1 cùng đọc `nextpid` thấy bằng **`5`**.
+- Cả hai cùng tăng lên `6` và **cùng cấp `PID = 5` cho 2 tiến trình khác nhau** → lỗi tranh chấp dữ liệu (**Race Condition**)!
+
+Để giải quyết, `xv6` dùng **Spinlock** (`kernel/spinlock.c`) — giống như **1 chiếc chìa khóa nhà vệ sinh công cộng duy nhất**:
+- Ai muốn sửa biến dùng chung phải gọi **`acquire(&lk)`** để cầm chìa khóa.
+- Lõi CPU thứ 2 đến sau thấy chìa khóa đã bị cầm (`lk->locked == 1`) thì đứng tại chỗ **xoay vòng lặp `while` chờ ở cửa** (tiếng Anh là *spin*, nên gọi là *Spinlock*!).
+- Lõi 1 làm xong gọi **`release(&lk)`** trả chìa khóa về `0` → Lõi 2 lập tức giật lấy chìa khóa đi vào!
+
+#### Chuyện 2: Bên trong `acquire(&lk)` làm 3 việc gì?
+1. **`push_off()` — Tắt ngắt trước khi cầm khóa:**  
+   *Tại sao?* Để tránh **Tự khóa chết mình (Self-Deadlock)**! Tưởng tượng bạn đang cầm chìa khóa phòng trong tay thì bị một cuộc gọi khẩn cấp (ngắt đồng hồ) cắt ngang trên chính CPU đó, mà hàm xử lý ngắt lại đòi đúng chiếc chìa khóa bạn đang cầm → hàm ngắt đứng chờ bạn trả khóa, còn bạn chờ hàm ngắt chạy xong mới trả khóa → **treo cứng cả máy mãi mãi!**  
+   *(Và tại sao dùng cặp `push_off()` / `pop_off()` chứ không bật/tắt ngắt thẳng? Vì đôi khi 1 hàm cầm **2 chìa khóa lồng nhau** — `push_off()` đếm số tầng vào `mycpu()->noff`; `pop_off()` chỉ bật lại ngắt khi đã trả hết tất cả chìa khóa: `noff == 0`!)*
+2. **Lệnh phần cứng `amoswap.w.aq`:**  
+   Nếu chỉ viết `if (lk->locked == 0) lk->locked = 1;` bằng C thường thì 2 lõi CPU vẫn có thể cùng vượt qua câu `if` cùng lúc! Chip RISC-V cung cấp lệnh nguyên tử **`amoswap`** — vừa kiểm tra vừa đặt `1` trong **đúng 1 thao tác phần cứng không thể bị xen ngang**.
+3. **`__sync_synchronize()` (lệnh `fence`):**  
+   CPU hiện đại hay tự tối ưu bằng cách đảo thứ tự lệnh chạy trước/sau. Lệnh `fence` dựng một **bức tường rào** cấm CPU đảo các lệnh đọc/ghi bên trong phòng ra ngoài trước khi đã cầm chắc chìa khóa!
+
+#### Chuyện 3: Tại sao `myproc()` phải tắt ngắt (`push_off`/`pop_off`), còn `p->trace_mask` lại KHÔNG cần khóa `p->lock`?
+- **Về `myproc()` (`kernel/proc.c:83`):** Hàm này làm 2 dòng: (1) hỏi *"tôi đang ở lõi CPU nào?"* (`cpuid()`), rồi (2) tra *"tiến trình nào đang chạy trên lõi đó?"* (`cpus[id].proc`). Nếu không tắt ngắt ở giữa, lỡ đúng lúc vừa xong dòng 1 thì ngắt đồng hồ bốc tiến trình sang chạy ở lõi CPU khác → dòng 2 đọc nhầm tiến trình của lõi cũ! Nên phải bọc `push_off()` / `pop_off()`.
+- **Về `p->trace_mask` (Đồ án 0):** Tại sao ta viết thẳng `myproc()->trace_mask = mask;` mà không gọi `acquire(&p->lock)`?
+  1. Một tiến trình tại một thời điểm chỉ chạy trên **duy nhất 1 lõi CPU** — khi nó đang chạy `sys_trace()` hoặc `syscall()`, không có tiến trình hay lõi CPU nào khác đụng tới `trace_mask` của nó.
+  2. Lúc tạo mới (`allocproc`), lúc xóa (`freeproc`), và lúc nhân bản (`fork`), khóa `p->lock` (hoặc `np->lock`) vốn **đang được giữ sẵn** trước khi tiến trình con được đưa ra cho `scheduler()` thấy (`RUNNABLE`).  
+  ⇒ **Tuyệt đối không thể xảy ra Race Condition!**
+
+#### Chuyện 4: Hai tiến trình trên 2 lõi CPU cùng in log trace có bị trộn chữ cái vào nhau không?
+- **Không!** Mở `kernel/printf.c:71-72`: Kernel `printf` tự động gọi **`acquire(&pr.lock)`** trước khi in cả dòng `"%d: syscall %s -> %d\n"`, in xong dấu xuống dòng `'\n'` mới gọi `release(&pr.lock)`.
+- Do đó, từng dòng log luôn nguyên vẹn chữ nào ra chữ nấy (chỉ có thứ tự dòng của PID 3 với dòng của PID 4 có thể xen kẽ nhau tùy lõi CPU nào giành được `pr.lock` trước).
+
+---
+
+### 10.6. Quy trình Build (`Makefile`) & Vì sao phải chuẩn hóa `LF` + `make clean`?
+
+Khi bạn gõ `make qemu`, máy tính tự chạy một **dây chuyền lắp ráp gồm 4 bước**:
+1. **Đẻ mã Assembly User:** Chạy `perl user/usys.pl > user/usys.S`, rồi biên dịch thành `user/usys.o` và gom chung vào thư viện User `ULIB`.
+2. **Biên dịch chương trình `trace`:** Biên dịch `user/trace.c` → `user/trace.o`, rồi nối với `ULIB` thành file chạy `user/_trace`.
+3. **Đóng gói ổ đĩa ảo `fs.img`:** Công cụ `mkfs/mkfs` đọc danh sách `UPROGS` (trong đó nhóm đã thêm `$U/_trace\`) rồi chép toàn bộ các chương trình User (bỏ dấu `_` ở đầu) vào file ảnh đĩa `fs.img`.
+4. **Biên dịch Kernel & chạy QEMU:** Nối toàn bộ `kernel/*.c, *.S` theo bản thiết kế `kernel/kernel.ld` (cố định `_entry` tại `0x80000000` và kiểm tra trang `TRAMPOLINE` không vượt quá 4KB) thành file `kernel/kernel`, rồi mở QEMU nạp `kernel/kernel` + `fs.img`!
+
+> **Hai mẹo nộp bài thầy hay hỏi thêm:**
+> - **Lỗi `LF` vs `CRLF` trên Windows:** Linux/Unix dùng ký tự xuống dòng là `LF` (`\n`), còn Windows dùng `CRLF` (`\r\n`). Nếu Git trên Windows tự đổi sang `CRLF`, lệnh `git diff` sẽ báo bạn sửa trắng cả nghìn dòng cũ! Nhóm đã cấu hình `git config core.autocrlf false` và giữ chuẩn `LF` để file `.patch` sạch bong chỉ chứa đúng 8 file sửa.
+> - **Ý nghĩa `make clean`:** Xóa sạch các file biên dịch tạm (`.o`, `.asm`, `usys.S`, `kernel/kernel`, `fs.img`) nặng hàng chục MB để gói `.zip` nộp lên Moodle nhỏ gọn và đảm bảo khi giảng viên giải nén ra sẽ biên dịch lại sạch sẽ từ đầu!
+
+> **Tóm tắt toàn bộ Chương 10 trong 5 câu ngắn gọn:**
+> 1. **Boot:** `entry.S` (cấp stack tạm) → `start.c` (M-Mode ủy quyền `ecall` bằng `medeleg`, lưu `hartid` vào `tp`, `mret` xuống S-Mode) → `main.c` → `init` (PID 1) → `sh` (PID 2) → `trace` (PID 3).
+> 2. **`trapframe` vs `context`:** `trapframe` cất hết 31 thanh ghi (User ↔ Kernel bị cắt ngang bất ngờ); `context`/`swtch.S` chỉ cất 14 thanh ghi callee-saved (Kernel ↔ `scheduler()` chủ động bàn giao ca).
+> 3. **Bí mật `forkret()`:** Con `fork()` đi qua `scheduler() → swtch() → forkret() → usertrapret()`, bỏ qua `syscall()`, nên không in `fork -> 0`.
+> 4. **Truyền tham số:** Số thường nằm trong `a0` thì dùng `argint()` (như `sys_trace`); con trỏ tới chuỗi/struct ở User phải dùng `copyin`/`copyout` kiểm tra qua User Page Table.
+> 5. **Đồng bộ đa lõi:** Spinlock dùng `push_off()` (chống Self-Deadlock) + `amoswap` + `fence`. `trace_mask` là tài sản riêng nên không cần `p->lock`; Kernel `printf` có `pr.lock` nên không trộn chữ.
 
 ---
 
