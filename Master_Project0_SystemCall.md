@@ -102,11 +102,22 @@ Trong hệ điều hành họ Unix (Linux, macOS, `xv6`), mọi chương trình 
 2. **`exec(tên_chương_trình, mảng_đối_số)` — Thay bộ quần áo mới:**
    - Lệnh `exec()` **KHÔNG tạo tiến trình mới**! Nó lấy chính tiến trình hiện tại, xóa sạch code/dữ liệu cũ trong RAM của tiến trình đó, rồi nạp code của chương trình mới vào chạy từ đầu hàm `main()`.
    - **HIỂU CỰC KỸ ĐIỂM NÀY:** Hãy coi tiến trình là **một con người**, còn chương trình đang chạy là **bộ quần áo** người đó mặc. `exec()` chỉ **thay quần áo mới**, còn con người đó vẫn giữ nguyên **số CCCD (`PID`)** và giữ nguyên **tờ hồ sơ `struct proc`** trong Kernel!
-   - Nếu `exec()` thành công, nó không bao giờ quay lại dòng code cũ nữa (vì code cũ bị xóa thay bằng code mới rồi!). Chỉ khi lỗi (như gõ sai tên lệnh không tồn tại) nó mới trả về `-1`.
+   - Nếu `exec()` thành công, nó không bao giờ quay lại dòng code cũ nữa (nhìn ví dụ thật ngay trong `user/trace.c:26–28`):
+     ```c
+     // File: user/trace.c (dòng 26–28)
+     exec(nargv[0], nargv);          // Thành công -> thay áo thành grep, KHÔNG quay về đây nữa!
+     printf("trace: exec failed\n"); // CHỈ chạy tới dòng này khi exec() bị lỗi (trả về -1)!
+     exit(0);
+     ```
    - **Tại sao Shell lại luôn ghép `fork()` + `exec()`?** Vì nếu Shell tự gọi `exec("grep")` luôn, chương trình Shell sẽ bị thay thế bằng `grep` và biến mất vĩnh viễn! Nên Shell phải `fork()` đẻ ra 1 đứa Con, rồi để đứa Con đó `exec("grep")`, còn Shell (Cha) vẫn sống khỏe mạnh chờ Con xong!
 3. **`exit(mã_thoát)` và `wait()` — Kết thúc và dọn dẹp:**
-   - Khi chạy xong, tiến trình gọi `exit(0)`. Nó đóng hết file, đổi trạng thái sang **`ZOMBIE`** (đã chết nhưng vẫn giữ tờ hồ sơ lại chờ Cha đọc mã thoát) và rời khỏi CPU **vĩnh viễn** (`exit()` không bao giờ `return`!).
-   - Tiến trình Cha gọi `wait()` để chờ Con chết, đọc mã thoát của Con rồi xóa trắng tờ hồ sơ của Con để tái sử dụng cho tiến trình tương lai.
+   - Khi chạy xong, tiến trình gọi `exit(0)` (vd `user/grep.c:62`). Nó đóng hết file, đổi trạng thái sang **`ZOMBIE`** (đã chết nhưng vẫn giữ tờ hồ sơ lại chờ Cha đọc mã thoát) và rời khỏi CPU **vĩnh viễn** (`exit()` không bao giờ `return`!).
+   - Tiến trình Cha gọi `wait()` (vd `user/init.c:42` hoặc `user/sh.c:170`) để chờ Con chết, đọc mã thoát của Con rồi xóa trắng tờ hồ sơ của Con:
+     ```c
+     // File: user/grep.c (dòng 62) & user/init.c (dòng 42)
+     exit(0);                 // Tiến trình Con kết thúc, thành ZOMBIE
+     wpid = wait((int *) 0);  // Tiến trình Cha chờ Con chết rồi thu gom hồ sơ
+     ```
 
 ### 1.4. Áp dụng ngay: Tại sao khi chạy lệnh trong `xv6`, `PID` luôn là `3` và `open` luôn trả về `3`?
 Khi bạn vừa bật `xv6` lên và thấy dấu nhắc `$ `:
@@ -167,10 +178,15 @@ Trong 32 thanh ghi của RISC-V, để hiểu Đồ án 0 bạn chỉ cần thu�
 ### 2.2. Hợp ngữ (Assembly) là gì?
 Code C (`int x = 5;`) chỉ dành cho con người đọc. Trình biên dịch (`gcc`) sẽ dịch code C thành các lệnh siêu ngắn mà CPU hiểu trực tiếp — gọi là **Assembly (Hợp ngữ)**.
 
-Trong Đồ án 0 phía User, bạn chỉ gặp đúng **3 lệnh Assembly** siêu đơn giản:
-1. `li a7, 22` (*Load Immediate*): Bỏ con số `22` vào thanh ghi `a7`.
-2. `ecall` (*Environment Call*): Lệnh đặc biệt để **gọi Kernel** (sẽ giải thích ngay ở Chương 3).
-3. `ret` (*Return*): Chạy xong hàm rồi, nhảy về địa chỉ đã ghi trong thanh ghi `ra`.
+Trong Đồ án 0 phía User, bạn chỉ gặp đúng **3 lệnh Assembly** siêu đơn giản — ghép lại thành đúng 1 hàm trong `user/usys.S`:
+```asm
+# File: user/usys.S (sinh ra từ user/usys.pl)
+.global trace
+trace:
+ li a7, SYS_trace   # 1. li (Load Immediate): bỏ con số 22 vào thanh ghi a7
+ ecall              # 2. ecall (Environment Call): lệnh đặc biệt để gọi Kernel!
+ ret                # 3. ret (Return): chạy xong rồi, nhảy về địa chỉ ghi trong ra
+```
 
 > **Tóm lại Chương 2:** Thanh ghi là ô nháp trong CPU. Gọi hàm thì bỏ tham số vào `a0..a5`, nhận kết quả về ở `a0`. Gọi Kernel thì ghi thêm mã số vào `a7` rồi chạy `ecall`.
 
@@ -264,6 +280,17 @@ Trong `xv6`, có **22 system call** được đánh số từ `1` đến `22`. T
 
 ### 4.3. Giải mã toàn bộ các con số trong bài chấm tự động (`grade-lab-syscall`)
 
+Trích trực tiếp 6 kịch bản test trong file `grade-lab-syscall` (dòng 13–66):
+```python
+# File: grade-lab-syscall (dòng 13–66 — rút gọn)
+r.run_qemu(shell_script(['trace 32 grep hello README']))          # 1 << 5  (read)
+r.run_qemu(shell_script(['trace 2097152 grep hello README']))     # 1 << 21 (close)
+r.run_qemu(shell_script(['trace 32896 grep hello README']))       # (1<<7) | (1<<15) (exec+open)
+r.run_qemu(shell_script(['trace 2147483647 grep hello README']))  # 2^31 - 1 (tất cả 22 syscall)
+r.run_qemu(shell_script(['grep hello README']))                   # mask = 0 (không in gì)
+r.run_qemu(shell_script(['trace 2 usertests forkforkfork']))      # 1 << 1  (fork + kế thừa con)
+```
+
 | Lệnh test trong đề | Con số `mask` tính từ đâu ra? | Bật công tắc nào? |
 | :--- | :--- | :--- |
 | `trace 32 grep hello README` | `2^5 = 1 << 5 = 32` | Chỉ theo dõi `read` (số 5) |
@@ -274,6 +301,33 @@ Trong `xv6`, có **22 system call** được đánh số từ `1` đến `22`. T
 | `grep hello README` (không `trace`) | `mask = 0` (toàn số `0`) | Không theo dõi gì cả |
 
 ### 4.4. Bảng đầy đủ 22 System Call trong `xv6` (`kernel/syscall.h`)
+
+Toàn bộ file `kernel/syscall.h` (dòng 1–23):
+```c
+// File: kernel/syscall.h (dòng 1–23)
+#define SYS_fork    1
+#define SYS_exit    2
+#define SYS_wait    3
+#define SYS_pipe    4
+#define SYS_read    5
+#define SYS_kill    6
+#define SYS_exec    7
+#define SYS_fstat   8
+#define SYS_chdir   9
+#define SYS_dup    10
+#define SYS_getpid 11
+#define SYS_sbrk   12
+#define SYS_sleep  13
+#define SYS_uptime 14
+#define SYS_open   15
+#define SYS_write  16
+#define SYS_mknod  17
+#define SYS_unlink 18
+#define SYS_link   19
+#define SYS_mkdir  20
+#define SYS_close  21
+#define SYS_trace  22   // [MỚI THÊM cho Đồ án 0]
+```
 
 | Số (`num`) | Tên Macro | Chuỗi in ra | Giá trị `1 << num` | Nơi xử lý trong Kernel |
 | :-: | :--- | :--- | ---: | :--- |
@@ -323,7 +377,24 @@ Trước khi nhìn vào code thật, hãy tạm quên hết mọi file phức t�
 #### Mảnh ghép 1: Làm sao bên User có "nút bấm" gọi `trace(32)` để gửi yêu cầu vào Kernel?
 
 * **Vấn đề gặp phải:** `xv6` bản gốc chỉ có sẵn 21 system call (đánh số từ `1` đến `21`), hoàn toàn chưa có `trace`. Nếu bạn cứ thế viết `trace(32);` trong code C bên User, máy tính sẽ báo lỗi ngay vì không biết `trace` là ai, mã dịch vụ số mấy, và làm sao bấm chuông `ecall`.
-* **Cách giải quyết — nối một dây chuyền gồm 4 mắt xích:**
+* **Cách giải quyết — nối một dây chuyền gồm 4 mắt xích (xem thẳng 4 dòng code thêm vào):**
+  ```c
+  // 1. File: kernel/syscall.h (dòng 23) — đặt mã số dịch vụ
+  #define SYS_trace  22
+
+  // 2. File: user/user.h (dòng 25) — ghi tên hàm vào "thực đơn" User
+  int trace(int);
+  ```
+  ```perl
+  # 3. File: user/usys.pl (dòng 39) — tự sinh 3 lệnh Assembly (li a7, 22; ecall; ret)
+  entry("trace");
+  ```
+  ```makefile
+  # 4. File: Makefile (dòng 197) — đưa chương trình user/trace.c vào ổ đĩa ảo fs.img
+  UPROGS=\
+  	...
+  	$U/_trace\
+  ```
   1. **Đặt mã số dịch vụ (`kernel/syscall.h`):** Vì số `1..21` đã có chủ, ta đặt thêm `#define SYS_trace 22`. Cả bên User lẫn bên Kernel đều nhìn chung con số `22` này để hiểu ý nhau.
   2. **Ghi tên hàm vào "thực đơn" User (`user/user.h`):** Thêm dòng `int trace(int);` để trình biên dịch C bên User biết hàm `trace` nhận vào 1 số `int` (`mask`) và trả về 1 số `int`.
   3. **Tạo đoạn mã Assembly bấm chuông `ecall` (`user/usys.pl`):** Bạn nhớ Chương 2 và 3 chứ? Muốn gọi Kernel thì phải nạp mã `22` vào thanh ghi `a7` rồi chạy `ecall`. Thay vì bắt bạn viết tay bằng Assembly, `xv6` có sẵn file kịch bản `user/usys.pl`. Bạn chỉ cần thêm đúng 1 dòng `entry("trace");`, lúc biên dịch nó tự đẻ ra 3 lệnh Assembly (`li a7, 22; ecall; ret`)!
@@ -336,23 +407,38 @@ Trước khi nhìn vào code thật, hãy tạm quên hết mọi file phức t�
 * **Vấn đề gặp phải:** Sau khi User gọi `trace(32)` xong, phải một lúc sau chương trình `grep` mới chạy và gọi `read()`. Lúc đó Kernel phải **nhớ được** rằng tiến trình này đang bật công tắc `32`! Vậy **cất số `32` vào đâu?**
   - *Nếu cất vào 1 biến toàn cục chung cho cả hệ điều hành:* **SAI!** Vì khi `PID 3` bật `trace(32)`, cả Shell (`PID 2`) lẫn các tiến trình khác cũng sẽ bị in log theo!
   - *Giải pháp đúng:* Nhớ Chương 1 không? Mỗi tiến trình đều có một **tờ hồ sơ lý lịch riêng** trong Kernel gọi là **`struct proc`**. Ta cất riêng vào tờ hồ sơ của từng tiến trình!
-* **Cách giải quyết (sửa 2 file):**
-  1. **Thêm 1 ô mới vào tờ hồ sơ (`kernel/proc.h`):** Thêm trường `int trace_mask;` vào bên trong `struct proc`. Từ giờ mỗi tiến trình có bảng 32 công tắc riêng, không ai đụng ai!
-  2. **Chăm sóc ô `trace_mask` ở 4 thời điểm trong đời một tiến trình (`kernel/proc.c`):**
-     - *Lúc mới tạo tiến trình từ kho hồ sơ trống (`allocproc`):* Phải gán `p->trace_mask = 0;` để chắc chắn mặc định tất cả công tắc đều TẮT (không dính số rác cũ).
-     - *Lúc tiến trình chết và bị thu hồi hồ sơ (`freeproc`):* Gán lại `p->trace_mask = 0;` xóa sạch dấu vết trước khi cất tờ hồ sơ về kho.
-     - *Lúc tiến trình Cha đẻ ra tiến trình Con (`fork`):* Vì `fork()` tạo một tờ hồ sơ Con mới tinh (lúc đầu có `trace_mask = 0`), nên ta phải tự tay chép `np->trace_mask = p->trace_mask;` để Con (và Cháu sau này) kế thừa đúng bảng công tắc của Cha!
-     - *Lúc tiến trình đổi sang chạy chương trình khác (`exec`):* **Không cần sửa gì cả!** Vì như Chương 1 đã giải thích, `exec()` chỉ thay "bộ quần áo" (code bên User), còn tờ hồ sơ `struct proc` vẫn giữ nguyên nên `trace_mask` tự động còn nguyên!
+* **Cách giải quyết (sửa 2 file — xem thẳng 4 dòng code thêm vào):**
+  ```c
+  // 1. File: kernel/proc.h (dòng 107) — thêm 1 ô mới vào tờ hồ sơ struct proc
+  struct proc {
+    ...
+    int trace_mask;              // Bảng 32 công tắc theo dõi syscall riêng của tiến trình
+  };
+
+  // 2. File: kernel/proc.c (dòng 149, 173, 309) — chăm sóc trace_mask theo vòng đời tiến trình
+  // Trong allocproc():  p->trace_mask = 0;            // Mới tạo -> tắt hết mặc định
+  // Trong freeproc():   p->trace_mask = 0;            // Chết/thu hồi -> xóa sạch
+  // Trong fork():       np->trace_mask = p->trace_mask; // Đẻ con -> con kế thừa của cha!
+  ```
+  - *Lúc tiến trình đổi sang chạy chương trình khác (`exec`):* **Không cần sửa gì cả!** Vì như Chương 1 đã giải thích, `exec()` chỉ thay "bộ quần áo" (code bên User), còn tờ hồ sơ `struct proc` vẫn giữ nguyên nên `trace_mask` tự động còn nguyên!
 
 ---
 
 #### Mảnh ghép 3: Viết hàm "nhân viên tiếp nhận" trong Kernel để đọc số `32` và ghi vào hồ sơ
 
-* **Vấn đề gặp phải:** Khi User gọi `trace(32)` và bấm `ecall`, số `32` đang nằm trong thanh ghi `a0` của User. Ngay khi CPU nhảy vào Kernel, phần cứng và đoạn mã đón khách đã cất toàn bộ 31 thanh ghi của User (gồm cả `a0 = 32`) vào một cái **"tủ giữ đồ"** gắn kèm theo tiến trình gọi là **`trapframe`** *(bạn sẽ học chi tiết cái tủ này ở Chương 9; ngay lúc này chỉ cần nhớ `p->trapframe->a0` chính là chỗ chứa số `32` mà User vừa gửi lên!)*. Bây giờ ta cần viết một hàm trong Kernel để lấy số `32` đó ra và lưu vào `trace_mask`.
-* **Cách giải quyết (`kernel/sysproc.c`):** Viết hàm `sys_trace()` làm đúng 3 việc siêu ngắn gọn:
-  1. **Lấy tham số từ tủ giữ đồ:** Gọi `argint(0, &mask);`. Đây là hàm có sẵn của `xv6`, số `0` nghĩa là *"lấy tham số đầu tiên (từ `a0`) bỏ vào biến `mask`"*. Chạy xong dòng này thì `mask = 32`.
-  2. **Ghi vào hồ sơ tiến trình đang chạy:** Gọi `myproc()->trace_mask = mask;`. Trong đó `myproc()` là hàm có sẵn trả về tờ hồ sơ `struct proc` của chính tiến trình đang chạy trên CPU lúc này.
-  3. **Báo thành công:** `return 0;` để gửi số `0` trả về cho User.
+* **Vấn đề gặp phải:** Khi User gọi `trace(32)` và bấm `ecall`, số `32` đang nằm trong thanh ghi `a0` của User. Ngay khi CPU nhảy vào Kernel, phần cứng và đoạn mã đón khách đã cất toàn bộ 31 thanh ghi của User (gồm cả `a0 = 32`) vào một cái **"tủ giữ đồ"** gắn kèm theo tiến trình gọi là **`trapframe`** *(chi tiết cái tủ ở Chương 9; hiện tại chỉ cần nhớ `p->trapframe->a0` chính là chỗ chứa số `32` mà User vừa gửi lên!)*. Bây giờ ta cần viết một hàm trong Kernel để lấy số `32` đó ra và lưu vào `trace_mask`.
+* **Cách giải quyết (`kernel/sysproc.c:95–102`):** Viết hàm `sys_trace()` gồm đúng 3 dòng xử lý siêu ngắn gọn:
+  ```c
+  // File: kernel/sysproc.c (dòng 95–102)
+  uint64
+  sys_trace(void)
+  {
+    int mask;
+    argint(0, &mask);            // 1. Lấy tham số đầu tiên (từ a0) bỏ vào mask (= 32)
+    myproc()->trace_mask = mask; // 2. Ghi vào hồ sơ tiến trình đang chạy
+    return 0;                    // 3. Báo thành công về cho User
+  }
+  ```
 
 ---
 
@@ -365,19 +451,19 @@ Trước khi nhìn vào code thật, hãy tạm quên hết mọi file phức t�
     2. Tra một **danh bạ con trỏ hàm (`syscalls[]`)** để gọi đúng nhân viên xử lý (ví dụ `syscalls[5]()` gọi `sys_read()`, `syscalls[22]()` gọi `sys_trace()`).
     3. Nhân viên làm xong trả kết quả về, lễ tân cất kết quả đó vào ô **`p->trapframe->a0`** để lát nữa trao lại cho User.
 * **Cách giải quyết — ta chỉ cần lắp thêm đúng 3 thứ ngay tại quầy lễ tân (`kernel/syscall.c`):**
-  1. **Đăng ký `sys_trace` vào danh bạ `syscalls[]` ở vị trí `22`:** Để khi lễ tân thấy `a7 = 22`, lễ tân biết đường gọi hàm `sys_trace()`.
-  2. **Tạo thêm một bảng dịch số ra chữ (`syscall_names[]`):** Vì lễ tân chỉ cầm con số `num = 5`, nhưng đề bài bắt in ra chữ `"read"`, nên ta cần một mảng ánh xạ: ô `5` là `"read"`, ô `22` là `"trace"`...
-  3. **Kiểm tra công tắc & in log ngay SAU khi nhân viên làm xong:**
-     ```c
-     // Dòng có sẵn: gọi hàm xử lý syscall và cất kết quả trả về vào a0
-     p->trapframe->a0 = syscalls[num]();
+  ```c
+  // File: kernel/syscall.c (dòng 104, 130, 133–156, 168–171)
+  extern uint64 sys_trace(void);
+  static uint64 (*syscalls[])(void) = { ... [SYS_trace] sys_trace }; // 1. Đăng ký vào danh bạ
+  static char *syscall_names[]      = { ... [SYS_read] "read", ..., [SYS_trace] "trace" }; // 2. Bảng dịch số -> chữ
 
-     // Đoạn ta thêm vào: kiểm tra xem công tắc số 'num' có đang BẬT không
-     if ((p->trace_mask >> num) & 1) {
-       printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num], (int)p->trapframe->a0);
-     }
-     ```
-     *(Hiểu nôm na: Nhân viên vừa làm xong và bỏ kết quả vào `a0`, lễ tân lập tức liếc vào tờ hồ sơ của tiến trình xem công tắc số `num` có đang BẬT không — nếu BẬT thì in ngay `<PID>: syscall <tên> -> <kết_quả>` lên màn hình! Nhờ đặt ở quầy lễ tân chung này, chỉ cần viết đúng 3 dòng code mà theo dõi được hết cả 22 system call!)*
+  // 3. Trong hàm syscall(): gọi hàm xong rồi kiểm tra công tắc để in log!
+  p->trapframe->a0 = syscalls[num]();
+  if ((p->trace_mask >> num) & 1) {
+    printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num], (int)p->trapframe->a0);
+  }
+  ```
+  *(Hiểu nôm na: Nhân viên vừa làm xong và bỏ kết quả vào `a0`, lễ tân lập tức liếc vào tờ hồ sơ của tiến trình xem công tắc số `num` có đang BẬT không — nếu BẬT thì in ngay `<PID>: syscall <tên> -> <kết_quả>` lên màn hình! Nhờ đặt ở quầy lễ tân chung này, chỉ cần viết đúng 3 dòng code mà theo dõi được hết cả 22 system call!)*
 
 ---
 
@@ -794,19 +880,31 @@ Trong file `.patch` nộp bài (`24120070_24120089_24120122.patch`), nhóm sửa
 
 ### File 1: `kernel/syscall.h` (dòng 23)
 ```c
+// File: kernel/syscall.h (dòng 20–23)
+#define SYS_mkdir  20
 #define SYS_close  21
 #define SYS_trace  22
 ```
 > **Giảng viên giải thích:**
 > - `#define` định nghĩa hằng số `SYS_trace` có giá trị là `22` (liền sau `SYS_close` là `21`).
-> - Cả User (`user/usys.S`) lẫn Kernel (`kernel/syscall.c`) đều `#include` file này để dùng chung đúng số `22`, không bao giờ bị lệch mã số giữa hai bên.
+> - Cả User (`user/usys.S`, do dòng `7` của `user/usys.pl` in ra `#include "kernel/syscall.h"`) lẫn Kernel (`kernel/syscall.c:7`) đều `#include` đúng file này:
+>   ```c
+>   // File: user/usys.pl (dòng 7) & kernel/syscall.c (dòng 7)
+>   #include "kernel/syscall.h"
+>   ```
+>   Nhờ dùng chung 1 file header, User và Kernel không bao giờ bị lệch mã số `22`!
 
 ---
 
 ### File 2: `user/user.h` (dòng 25)
 ```c
+// File: user/user.h (dòng 20–26 — danh sách khai báo system call cho User)
+int dup(int);
+int getpid(void);
+char* sbrk(int);
+int sleep(int);
 int uptime(void);
-int trace(int);
+int trace(int);   // [MỚI THÊM]
 ```
 > **Giảng viên giải thích:**
 > - Đây là file header khai báo tất cả các hàm và system call mà chương trình User được phép gọi.
@@ -817,6 +915,9 @@ int trace(int);
 
 ### File 3: `user/usys.pl` (dòng 39)
 ```perl
+# File: user/usys.pl (dòng 7–16 và dòng 39)
+print "#include \"kernel/syscall.h\"\n";
+
 sub entry {
     my $name = shift;
     print ".global $name\n";
@@ -826,10 +927,15 @@ sub entry {
     print " ret\n";
 }
 ...
-entry("trace");
+entry("trace");   # [MỚI THÊM]
 ```
 > **Giảng viên giải thích:**
-> - File `.pl` là kịch bản viết bằng ngôn ngữ Perl. Khi bạn chạy `make`, `Makefile` chạy lệnh `perl user/usys.pl > user/usys.S` để tự động tạo ra mã Assembly cho cả 22 system call.
+> - File `.pl` là kịch bản viết bằng ngôn ngữ Perl. Khi bạn chạy `make`, `Makefile` (dòng `159–160`) tự chạy:
+>   ```makefile
+>   # File: Makefile (dòng 159–160)
+>   $U/usys.S : $U/usys.pl
+>   	perl $U/usys.pl > $U/usys.S
+>   ```
 > - Thêm dòng `entry("trace");` sẽ sinh ra đúng 5 dòng Assembly sau trong `user/usys.S`:
 >   ```asm
 >   .global trace
@@ -896,15 +1002,19 @@ entry("trace");
 
 ### File 5: `Makefile` (dòng 197)
 ```makefile
+# File: Makefile (dòng 180–197 và dòng 277–278)
 UPROGS=\
 	$U/_cat\
 	...
 	$U/_zombie\
 	$U/_trace\
+
+fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
+	mkfs/mkfs fs.img README $(UEXTRA) $(UPROGS)
 ```
 > **Giảng viên giải thích:**
 > - `$U` là viết tắt của thư mục `user`.
-> - Thêm `$U/_trace\` vào `UPROGS` để khi gõ `make qemu`, `make` tự biên dịch `user/trace.c` thành file thực thi `user/_trace` rồi công cụ `mkfs` đóng gói nó vào ổ đĩa ảo `fs.img` dưới tên lệnh `trace` (tự bỏ dấu `_`).
+> - Thêm `$U/_trace\` vào `UPROGS` để khi gõ `make qemu`, `make` tự biên dịch `user/trace.c` thành file thực thi `user/_trace` rồi dòng `278` gọi `mkfs/mkfs` đóng gói nó vào ổ đĩa ảo `fs.img` dưới tên lệnh `trace` (tự bỏ dấu `_`).
 > - **Nếu quên dòng này?** Trong `xv6`, gõ `trace 32 ...` sẽ báo `exec trace failed` vì ổ đĩa không có lệnh `trace`.
 
 ---
@@ -1196,17 +1306,38 @@ Cùng giải mã từng con số một để thầy hỏi dòng nào bạn cũng
      }
      ```
 5. **BẪY #3 — Tại sao `read` ra `1023`, rồi giảm dần, cuối cùng `0` (sao không phải `1024`)?**
-   - Mở `user/grep.c:8,18`:
+   - Xem trực tiếp `user/grep.c` (dòng `8`, `17–34`):
      ```c
+     // File: user/grep.c (dòng 8, 17–34)
      char buf[1024];
      ...
-     while((n = read(fd, buf+m, sizeof(buf)-m-1)) > 0)
+     m = 0;
+     while((n = read(fd, buf+m, sizeof(buf)-m-1)) > 0){
+       m += n;
+       buf[m] = '\0';
+       p = buf;
+       while((q = strchr(p, '\n')) != 0){ ... p = q+1; }
+       if(m > 0){
+         m -= p - buf;         // Tính số byte dư bị cắt ngang giữa dòng!
+         memmove(buf, p, m);   // Dời m byte dư đó lên đầu mảng buf
+       }
+     }
      ```
-   - `grep` có giỏ `1024` byte nhưng luôn **chừa 1 byte cuối** cho ký tự `'\0'`, đồng thời sau mỗi lần đọc, phần đuôi bị cắt ngang giữa dòng (chưa gặp `'\n'`) dài `m` byte sẽ được đẩy về đầu giỏ (`m -= p - buf; memmove(buf, p, m);`). Nên lần đọc kế tiếp chỉ đọc tối đa `1024 - m - 1` byte!
+   - `grep` có giỏ `1024` byte nhưng luôn **chừa 1 byte cuối** cho ký tự `'\0'`, đồng thời sau mỗi lần đọc, phần đuôi bị cắt ngang giữa dòng (chưa gặp `'\n'`) dài `m` byte sẽ được đẩy về đầu giỏ. Nên lần đọc kế tiếp chỉ đọc tối đa `1024 - m - 1` byte!
    - **Lưu ý thực tế cực chuẩn giữa đề PDF 2023 và repo 2024:**
      - **Trên ví dụ trong đề PDF (bản `README` năm 2023 dài `2059` byte):** Lần 1 đọc `1023` (cắt ngang dư `m = 57` byte) → Lần 2 đọc `1024 - 57 - 1 = 966` → Lần 3 đọc nốt `70` byte cuối → Lần 4 gặp EOF trả `0`.
      - **Trên file `README` thật trong repo `xv6-labs-2024` của bạn (dài `2292` byte):** Lần 1 đọc `1023` (cắt ngang đúng chuỗi `"Shivam Handa, ... jaichenhengj"` dài `m = 52` byte) → Lần 2 đọc `1024 - 52 - 1 = 971` (dư `m = 62` byte) → Lần 3 đọc nốt `298` byte cuối → Lần 4 gặp EOF trả `0`! *(Đó là lý do bài chấm tự động `grade-lab-syscall` dùng `\d+` thay vì khóa cứng con số!)*
-6. **`syscall close -> 0`:** `grep` đóng file `fd = 3`, thành công trả về `0`.
+6. **`syscall close -> 0`:** `user/grep.c:60` gọi `close(fd)` đóng cửa `fd = 3`, vào `sys_close()` trong `kernel/sysfile.c:97–108` giải phóng ô `ofile[3]` và trả về `0`:
+   ```c
+   // File: kernel/sysfile.c (dòng 97–108)
+   uint64 sys_close(void) {
+     int fd; struct file *f;
+     if(argfd(0, &fd, &f) < 0) return -1;
+     myproc()->ofile[fd] = 0;  // Trả lại cửa fd = 3 thành trống
+     fileclose(f);
+     return 0;                 // Thành công trả về 0!
+   }
+   ```
 7. **BẪY #4 — Bit `SYS_exit` (số 2) đang BẬT trong `2147483647`, tại sao KHÔNG CÓ dòng `3: syscall exit -> 0`?**
    - Xem trực tiếp code thật của `sys_exit()` và `exit()`:
      ```c
