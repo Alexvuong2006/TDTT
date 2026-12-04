@@ -453,8 +453,29 @@ flowchart TD
   - Lúc bấm `ecall`, trên phiếu yêu cầu đã có đủ 2 thông tin: `a7 = 22` (*"tôi muốn dùng dịch vụ `trace`"*), `a0 = 32` (*"tham số là `32`"*).
 
 * **Bước 4 — Phần cứng CPU & `kernel/trampoline.S` (`uservec`) đón khách vào Kernel:**
-  - Ngay khoảnh khắc `ecall` chạy, phần cứng CPU tự làm liền một mạch: nâng quyền từ **User Mode → Kernel Mode (S-Mode)**, cắm kẹp sách `sepc` tại dòng `ecall`, ghi nguyên nhân `scause = 8` (mã số quy ước cho *"khách vừa bấm `ecall` gọi System Call"*), rồi nhảy vào cửa đón khách tên là **`uservec`** (`kernel/trampoline.S:22`).
-  - `uservec` mở cái "tủ giữ đồ" **`TRAPFRAME`** của `PID 3` và cất sạch 31 thanh ghi của khách vào đó (vậy trong tủ giờ có **`a0 = 32`** và **`a7 = 22`**!). Xong, nó đổi bản đồ bộ nhớ từ của User sang của Kernel rồi nhảy vào hàm C **`usertrap()`**. *(Ta sẽ đọc nguyên văn code `trampoline.S` ở Chương 9.)*
+  - Ngay khoảnh khắc `ecall` chạy, phần cứng CPU tự làm liền một mạch: nâng quyền từ **User Mode → Kernel Mode (S-Mode)**, cắm kẹp sách `sepc` tại dòng `ecall`, ghi nguyên nhân `scause = 8` (mã số quy ước cho *"khách vừa bấm `ecall` gọi System Call"*), rồi nhảy vào cửa đón khách tên là **`uservec`** (`kernel/trampoline.S:22–98`):
+    ```asm
+    # File: kernel/trampoline.S (dòng 22–98 — rút gọn phần lặp 30 thanh ghi)
+    uservec:
+            csrw sscratch, a0      # Đặt tạm a0 (= 32) lên khay phụ sscratch để khỏi mất!
+            li a0, TRAPFRAME       # Mở tủ giữ đồ TRAPFRAME của PID 3
+            sd ra, 40(a0)          # Cất lần lượt 30 thanh ghi User vào tủ
+            ...
+            sd a7, 168(a0)         # Cất a7 (= 22, SYS_trace) vào p->trapframe->a7
+            ...
+            csrr t0, sscratch      # Lấy lại a0 gốc (= 32) từ khay phụ sscratch
+            sd t0, 112(a0)         # Cất a0 (= 32) vào p->trapframe->a0!
+
+            ld sp, 8(a0)           # Chuyển sang dùng Kernel Stack (kernel_sp)
+            ld tp, 32(a0)          # Khôi phục số thứ tự lõi CPU (kernel_hartid)
+            ld t0, 16(a0)          # Nạp địa chỉ hàm C usertrap() vào t0
+            ld t1, 0(a0)           # Nạp bản đồ bộ nhớ Kernel (kernel_satp) vào t1
+            sfence.vma zero, zero  # Chờ cất tủ xong hẳn
+            csrw satp, t1          # Đổi sang bản đồ bộ nhớ Kernel!
+            sfence.vma zero, zero  # Xóa bộ nhớ đệm địa chỉ cũ (TLB)
+            jr t0                  # Nhảy thẳng vào hàm C usertrap() trong kernel/trap.c!
+    ```
+  - Nhìn vào code trên bạn thấy tận mắt: trước khi vào `usertrap()`, trong tủ `TRAPFRAME` của `PID 3` đã cất gọn **`a0 = 32`** (offset `112`) và **`a7 = 22`** (offset `168`)! *(Chương 9 sẽ giải thích sâu thêm vì sao cần `sscratch`, `TRAMPOLINE` và `sfence.vma`.)*
 
 * **Bước 5 — `kernel/trap.c` (`usertrap()`) phân loại yêu cầu và gọi `syscall()`:**
   - Xem trực tiếp code thật của `usertrap()` trong `kernel/trap.c`:
@@ -505,15 +526,44 @@ flowchart TD
     ```
   - **(Từ giây phút này, công tắc số 5 `read` của `PID 3` đã chính thức BẬT!)**
 
-* **Bước 8 — Lễ tân chốt sổ và đưa khách quay về User Space (`usertrapret()` → `sret`):**
-  - Quay về `kernel/syscall.c:168`: Lễ tân ghi kết quả `0` vào tủ **`p->trapframe->a0 = 0`** (ghi đè lên số `32` cũ).
-  - Dòng `169`: Lễ tân kiểm tra `(p->trace_mask >> 22) & 1` tức `(32 >> 22) & 1` → kết quả bằng **`0`** (vì trong số `32`, chỉ có bit `5` bật, bit `22` tắt!) → **không in gì cả**. *(Lưu ý: nếu lúc đầu bạn gõ `trace 2147483647` thì bit `22` cũng đang bật, nên ngay tại bước này nó sẽ in `3: syscall trace -> 0`!)*
-  - `syscall()` xong việc, quay lại `kernel/trap.c:83`:
+* **Bước 8 — Lễ tân chốt sổ và đưa khách quay về User Space (`syscall()` → `usertrapret()` → `userret` → `sret`):**
+  - Quay về `kernel/syscall.c:168–171`: Lễ tân ghi kết quả `0` vào tủ **`p->trapframe->a0 = 0`** (ghi đè lên số `32` cũ), rồi kiểm tra công tắc số `22`:
     ```c
-    // File: kernel/trap.c (dòng 83)
-    usertrapret();                 // Đổi lại sổ User, trả 31 thanh ghi (a0 = 0), chạy sret!
+    // File: kernel/syscall.c (dòng 168–171)
+    p->trapframe->a0 = syscalls[num]();        // Ghi kết quả 0 vào p->trapframe->a0
+    if((p->trace_mask >> num) & 1) {           // (32 >> 22) & 1 == 0 -> không in!
+      printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num], (int)p->trapframe->a0);
+    }
     ```
-  - CPU hạ về User Mode, nhảy đúng tới lệnh `ret` trong `user/usys.S`, và lệnh `ret` đưa bạn về lại dòng `17` của `user/trace.c` với kết quả `trace(32) == 0`!
+    *(Lưu ý: nếu lúc đầu bạn gõ `trace 2147483647` thì bit `22` cũng đang bật, nên ngay tại dòng `170` nó sẽ in `3: syscall trace -> 0`!)*
+  - `syscall()` xong việc, quay lại dòng `83` của `kernel/trap.c` gọi **`usertrapret()`**, rồi `usertrapret()` nhảy sang **`userret`** (`kernel/trampoline.S`) để chạy `sret`:
+    ```c
+    // File: kernel/trap.c (dòng 83 và trích cốt lõi hàm usertrapret() dòng 90–130)
+    usertrapret();
+    ...
+    intr_off();                                // Tắt ngắt vì sắp đổi stvec về uservec
+    w_stvec(TRAMPOLINE + (uservec - trampoline)); // Đặt lại cửa đón cho lần ecall sau
+    unsigned long x = r_sstatus();
+    x &= ~SSTATUS_SPP;                         // Đặt SPP = 0 -> hẹn sret hạ về User Mode
+    x |= SSTATUS_SPIE;                         // Bật lại ngắt khi về User Mode
+    w_sstatus(x);
+    w_sepc(p->trapframe->epc);                 // Cắm lại kẹp sách vào lệnh 'ret' của usys.S!
+    uint64 satp = MAKE_SATP(p->pagetable);
+    ((void (*)(uint64))trampoline_userret)(satp); // Gọi userret(satp) trong trampoline.S
+    ```
+    ```asm
+    # File: kernel/trampoline.S (dòng 101–151 — trích cốt lõi userret)
+    userret:
+            sfence.vma zero, zero
+            csrw satp, a0          # Đổi lại sang bản đồ bộ nhớ của User!
+            sfence.vma zero, zero
+            li a0, TRAPFRAME
+            ld ra, 40(a0)          # Khôi phục 30 thanh ghi cũ cho User
+            ...
+            ld a0, 112(a0)         # Khôi phục a0 = 0 (kết quả trả về của trace!)
+            sret                   # Hạ S-Mode -> U-Mode, nhảy về lệnh 'ret' trong user/usys.S!
+    ```
+  - CPU hạ về User Mode, chạy lệnh `ret` trong `user/usys.S`, quay về đúng dòng `17` của `user/trace.c` với kết quả `trace(32) == 0`!
 
 ---
 
@@ -525,28 +575,69 @@ flowchart TD
 
 * **Bước 9 — `user/trace.c` gọi `exec("grep", ...)` để "thay áo" thành `grep`:**
   1. **Chuẩn bị lệnh con ở `user/trace.c` (dòng 22–26):**  
-     Sau khi `trace(32)` trả về `0` (thành công), `trace.c` cắt bỏ 2 từ đầu (`"trace"`, `"32"`), gom 3 từ còn lại vào mảng `nargv = ["grep", "hello", "README", 0]`, rồi gọi:
+     Sau khi `trace(32)` trả về `0`, `trace.c` cắt bỏ 2 từ đầu (`"trace"`, `"32"`), chép 3 từ còn lại sang mảng `nargv = ["grep", "hello", "README", 0]` rồi gọi `exec`:
      ```c
-     exec(nargv[0], nargv);   // tức là exec("grep", ["grep", "hello", "README", 0])
+     // File: user/trace.c (dòng 22–26)
+     for(i = 2; i < argc && i < MAXARG; i++){
+       nargv[i-2] = argv[i];       // nargv[0]="grep", nargv[1]="hello", nargv[2]="README"
+     }
+     nargv[argc-2] = 0;            // nargv[3] = 0 (NULL đánh dấu hết mảng)
+     exec(nargv[0], nargv);        // tức là exec("grep", ["grep", "hello", "README", 0])
      ```
-  2. **Đi vào Kernel qua cửa cũ:**  
-     Bản thân `exec` cũng là một System Call! Trình biên dịch đặt `a0 = địa chỉ "grep"`, `a1 = địa chỉ mảng nargv`; `user/usys.S` nạp **`a7 = 7`** (`SYS_exec`) rồi bấm **`ecall`**. CPU lại đi đúng đường `uservec → usertrap → syscall()`. Quầy lễ tân thấy `a7 = 7` nên gọi `syscalls[7]()` tức `sys_exec()` → `exec()` (`kernel/exec.c`).
-  3. **Bên trong `kernel/exec.c`, Kernel làm 4 việc để "thay bộ quần áo":**
-     - Tìm file chương trình `grep` trên ổ đĩa ảo (`namei("grep")`), tạo một **cuốn sổ bộ nhớ User mới tinh** (`pagetable` mới) và chép mã máy + dữ liệu của `grep` vào đó, dựng User Stack mới đẩy 3 chuỗi `"grep"`, `"hello"`, `"README"` lên stack.
-     - Sau đó Kernel chạy đúng đoạn code "chốt thay áo" này trong `kernel/exec.c`:
-       ```c
-       // File: kernel/exec.c (dòng 115, 124–131)
-       p->trapframe->a1 = sp;            // Đặt tham số thứ 2 (argv) cho main() của grep
+  2. **Đi vào Kernel qua `user/usys.S` → `syscall()` → `sys_exec()` (`kernel/sysfile.c:434–469`):**  
+     ```asm
+     # File: user/usys.S — stub của exec
+     .global exec
+     exec:
+      li a7, SYS_exec              # Nạp mã 7 vào thanh ghi a7 (a0="grep", a1=nargv)
+      ecall                        # Bấm chuông vào Kernel!
+      ret
+     ```
+     ```c
+     // File: kernel/sysfile.c (dòng 434–469 — trích cốt lõi sys_exec())
+     uint64 sys_exec(void) {
+       char path[MAXPATH], *argv[MAXARG];
+       argaddr(1, &uargv);                   // Lấy con trỏ mảng nargv từ a1
+       if(argstr(0, path, MAXPATH) < 0) return -1; // Copy chuỗi "grep" từ User sang Kernel
+       for(i=0;; i++){                       // Lần lượt copy từng chuỗi "grep", "hello", "README"
+         fetchaddr(uargv+sizeof(uint64)*i, (uint64*)&uarg);
+         if(uarg == 0){ argv[i] = 0; break; }
+         argv[i] = kalloc();
+         fetchstr(uarg, argv[i], PGSIZE);
+       }
+       int ret = exec(path, argv);           // Gọi hàm exec() thật trong kernel/exec.c!
        ...
-       oldpagetable = p->pagetable;
-       p->pagetable = pagetable;         // Thay cuốn sổ User mới (chứa grep)
-       p->sz = sz;                       // Cập nhật kích thước bộ nhớ mới
-       p->trapframe->epc = elf.entry;    // Trỏ kẹp sách sang hàm main() của grep!
-       p->trapframe->sp = sp;            // Trỏ stack sang User Stack mới
-       proc_freepagetable(oldpagetable, oldsz); // Xóa sổ cũ của trace.c
+       return ret;                           // Trả về argc (= 3) cho syscall()!
+     }
+     ```
+  3. **Bên trong `kernel/exec.c`, Kernel làm 4 việc để "thay bộ quần áo":**
+     ```c
+     // File: kernel/exec.c (dòng 36, 49, 91–131 — các bước cốt lõi trong exec())
+     if((ip = namei(path)) == 0) { ... return -1; } // 1. Tìm file thực thi "grep" trên đĩa
+     if((pagetable = proc_pagetable(p)) == 0) goto bad; // 2. Tạo cuốn sổ User MỚI TINH
+     ... // Nạp mã máy ELF của grep vào pagetable mới & cấp User Stack + Guard Page
 
-       return argc; // Trả về 3 -> syscall() ghi vào a0 làm tham số thứ 1 (argc) cho main()!
-       ```
+     for(argc = 0; argv[argc]; argc++) {            // 3. Đếm argc (= 3) và đẩy chuỗi lên Stack mới
+       sp -= strlen(argv[argc]) + 1;
+       sp -= sp % 16;
+       copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1);
+       ustack[argc] = sp;
+     }
+     ustack[argc] = 0;
+     ... // Đẩy mảng con trỏ ustack lên Stack mới
+
+     // 4. Chốt thay áo cho tiến trình PID 3:
+     p->trapframe->a1 = sp;            // Đặt tham số thứ 2 (argv) cho main() của grep
+     ...
+     oldpagetable = p->pagetable;
+     p->pagetable = pagetable;         // Thay cuốn sổ User mới (chứa grep)
+     p->sz = sz;                       // Cập nhật kích thước bộ nhớ mới
+     p->trapframe->epc = elf.entry;    // Trỏ kẹp sách sang hàm main() của grep!
+     p->trapframe->sp = sp;            // Trỏ stack sang User Stack mới
+     proc_freepagetable(oldpagetable, oldsz); // Xóa sổ cũ của trace.c
+
+     return argc; // Trả về 3 -> syscall() ghi vào a0 làm tham số thứ 1 (argc) cho main()!
+     ```
   4. **ĐIỂM MẤU CHỐT CỦA TOÀN BÀI:**  
      Nhìn thẳng vào đoạn code `kernel/exec.c` ở trên, bạn thấy tận mắt những thứ `exec()` **KHÔNG HỀ ĐỤNG TỚI** trên tờ hồ sơ `struct proc` của `PID 3`:
      - `p->pid` **vẫn là `3`** (không tạo người mới!).
@@ -610,11 +701,32 @@ flowchart TD
     Hãy theo dõi **4 lần lặp** của vòng `while` này:
 
     1. **Lần lặp 1 (`m = 0`):**
-       - `grep` gọi `read(3, buf + 0, 1023)` → `usys.S` nạp **`a7 = 5`** (`SYS_read`), bấm **`ecall`** → `uservec` → `usertrap` → quầy lễ tân `syscall()`.
-       - Lễ tân gọi `syscalls[5]()` (`sys_read`). Kernel đọc `1023` byte đầu của `README` chép vào `buf` của `grep`, rồi trả về `1023`.
-       - Lễ tân ghi **`p->trapframe->a0 = 1023`**.
-       - Lễ tân kiểm tra công tắc số `5`: `(p->trace_mask >> 5) & 1` = `(32 >> 5) & 1` = **`1`** → **TRÚNG RỒI (ĐANG BẬT)!**
-       - Kernel lập tức chạy `printf` in ra màn hình:
+       - `grep` gọi `read(3, buf + 0, 1023)` → đi qua `user/usys.S` → `syscall()` → `sys_read()` (`kernel/sysfile.c:68–80`) → in log ngay tại `kernel/syscall.c:168–171`:
+         ```asm
+         # File: user/usys.S — stub của read
+         read:
+          li a7, SYS_read          # Nạp mã 5 vào a7 (a0=3, a1=buf, a2=1023)
+          ecall                    # Bấm chuông vào Kernel!
+          ret
+         ```
+         ```c
+         // File: kernel/sysfile.c (dòng 68–80 — hàm sys_read())
+         uint64 sys_read(void) {
+           struct file *f;
+           int n; uint64 p;
+           argaddr(1, &p);         // Lấy địa chỉ mảng buf của grep từ a1
+           argint(2, &n);          // Lấy số byte cần đọc (= 1023) từ a2
+           if(argfd(0, 0, &f) < 0) return -1; // Lấy file README từ fd = 3 (a0)
+           return fileread(f, p, n);          // Đọc 1023 byte chép vào buf -> trả về 1023!
+         }
+
+         // Quay lại File: kernel/syscall.c (dòng 168–171)
+         p->trapframe->a0 = syscalls[num]();  // Lưu kết quả 1023 vào p->trapframe->a0
+         if((p->trace_mask >> num) & 1) {     // (32 >> 5) & 1 == 1 -> TRÚNG RỒI (BẬT)!
+           printf("%d: syscall %s -> %d\n", p->pid, syscall_names[num], (int)p->trapframe->a0);
+         }
+         ```
+       - Màn hình lập tức hiện ra:
          ```text
          3: syscall read -> 1023
          ```
@@ -645,11 +757,18 @@ flowchart TD
          ```
        - `grep` nhận `n = 0`, điều kiện `while(... > 0)` bị sai → **thoát vòng lặp `while`**!
 
-  * **Bước 10c — `grep` đóng file và kết thúc (`user/grep.c:60–62` & `kernel/proc.c:414–426`):**
+  * **Bước 10c — `grep` đóng file và kết thúc (`user/grep.c:60–62`, `kernel/sysproc.c:9–16` & `kernel/proc.c:414–426`):**
     - Dòng `60`: gọi `close(3)` (`a7 = 21`, bit `21` trong `32` là `0` → không in) để đóng file `README`.
-    - Dòng `62`: gọi `exit(0)` (`a7 = 2`). `PID 3` chuyển sang trạng thái `ZOMBIE`, đánh thức cha là **Shell (`PID 2`)** đang ngủ trong `wait(0)`.
-    - Shell (`PID 2`) tỉnh dậy bên trong hàm `wait()` của Kernel, gọi `freeproc(pp)` xóa sạch hồ sơ `PID 3` (đặt lại `trace_mask = 0`) rồi in lại dấu nhắc `$ `:
+    - Dòng `62`: gọi `exit(0)` (`a7 = 2`) → vào `sys_exit()` (`kernel/sysproc.c:9–16`) gọi `exit(0)` → `PID 3` chuyển thành `ZOMBIE`, đánh thức **Shell (`PID 2`)** đang ngủ trong `wait(0)`:
       ```c
+      // File: kernel/sysproc.c (dòng 9–16)
+      uint64 sys_exit(void) {
+        int n;
+        argint(0, &n);
+        exit(n);            // Đổi state = ZOMBIE, wakeup(p->parent), gọi sched() rời CPU!
+        return 0;           // Không bao giờ chạy tới đây
+      }
+
       // File: kernel/proc.c (dòng 414–426 — trong wait() của tiến trình Cha)
       if(pp->state == ZOMBIE){
         pid = pp->pid;
@@ -1184,7 +1303,16 @@ Giả sử `sh` và `grep` đang chạy cùng lúc. Cả hai chương trình đ�
   - Nếu `PTE_U = 1` thì User Mode vào được; nếu **`PTE_U = 0`** thì **CẤM User Mode**, chỉ nhân viên (Kernel / S-Mode) mới được vào — User cố thò tay vào là bị CPU bắn lỗi giết ngay!
 - **TLB & lệnh `sfence.vma zero, zero` ("Xé tờ giấy nháp cũ"):**  
   Lần nào cũng lật sổ 3 cấp thì chậm, nên trong bụng CPU có **1 tờ giấy nháp nhớ nhanh** gọi là **TLB** (ghi sẵn mấy địa chỉ vừa tra gần nhất).  
-  **Nguy hiểm:** Khi CPU vừa đổi sang cầm cuốn sổ khác (`csrw satp`), **tờ giấy nháp TLB vẫn còn ghi kết quả của cuốn sổ CŨ!** Vì vậy, mỗi khi đổi `satp`, Kernel bắt buộc chạy lệnh **`sfence.vma zero, zero`** để **xé bỏ tờ giấy nháp TLB cũ**, ép CPU tra lại đúng trên cuốn sổ mới!
+  **Nguy hiểm:** Khi CPU vừa đổi sang cầm cuốn sổ khác (`csrw satp`), **tờ giấy nháp TLB vẫn còn ghi kết quả của cuốn sổ CŨ!** Vì vậy, mỗi khi đổi `satp`, Kernel bắt buộc chạy lệnh **`sfence.vma zero, zero`** để **xé bỏ tờ giấy nháp TLB cũ**, ép CPU tra lại đúng trên cuốn sổ mới:
+  ```c
+  // File: kernel/riscv.h (dòng 342–347) — hàm C bọc lệnh xóa TLB
+  static inline void
+  sfence_vma()
+  {
+    // zero, zero nghĩa là xóa sạch toàn bộ các mục trong TLB
+    asm volatile("sfence.vma zero, zero");
+  }
+  ```
 
 ---
 
@@ -1241,11 +1369,21 @@ Từ tình huống oái oăm đó, bắt buộc sinh ra **2 vấn đề** — v�
 > #define TRAMPOLINE (MAXVA - PGSIZE)      // Đỉnh cao nhất
 > #define TRAPFRAME  (TRAMPOLINE - PGSIZE) // Ngay dưới TRAMPOLINE
 >
-> // File: kernel/proc.c (dòng 193–206, trong proc_pagetable)
+> // File: kernel/proc.c (dòng 193–206, trong proc_pagetable — gắn lên CUỐN SỔ USER)
 > // Chỉ gắn PTE_R | PTE_X (KHÔNG có PTE_U!)
 > mappages(pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
 > // Chỉ gắn PTE_R | PTE_W (KHÔNG có PTE_U!)
 > mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe), PTE_R | PTE_W);
+>
+> // File: kernel/vm.c (dòng 54, trong kvmmake — gắn lên CUỐN SỔ KERNEL ở CÙNG địa chỉ TRAMPOLINE!)
+> kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+>
+> // File: kernel/exec.c (dòng 83–86) & kernel/vm.c (dòng 373–381 — tạo Guard Page chặn tràn Stack!)
+> uvmalloc(pagetable, sz, sz + (USERSTACK+1)*PGSIZE, PTE_W); // Cấp 1 trang Guard + 1 trang Stack
+> uvmclear(pagetable, sz - (USERSTACK+1)*PGSIZE);            // Xóa PTE_U của trang Guard!
+> // Bên trong uvmclear():
+> pte = walk(pagetable, va, 0);
+> *pte &= ~PTE_U;                                            // User chạm vào là bắn Page Fault!
 > ```
 > **Trả lời siêu dễ hiểu:**
 > - Khi chương trình đang chạy bình thường ở **User Mode**, vì `PTE_U = 0` nên User **bị khóa cửa**, tuyệt đối không thể tự mở tủ `TRAPFRAME` sửa gian lận hay nhảy bậy vào `TRAMPOLINE`.
@@ -1369,7 +1507,23 @@ usertrap(void)
 }
 ```
 - **Nhớ kỹ dòng 5 (`epc += 4`):** Nếu quên cộng 4, lúc `sret` quay về CPU sẽ chạy lại đúng lệnh `ecall` → lặp vô tận!
-- **Nhớ kỹ dòng 6 (`intr_on()`):** Bật lại ngắt sau khi đã đọc xong `sepc` và `scause` để các syscall chạy lâu (như đọc ổ đĩa) không làm đơ đồng hồ hệ thống.
+- **Nhớ kỹ dòng 2 (`w_stvec(kernelvec)`) và dòng 6 (`intr_on()`):** Xem luôn code của `intr_on()`, `intr_off()` và `kerneltrap()` để thấy chúng hoạt động cực đơn giản:
+  ```c
+  // File: kernel/riscv.h (dòng 288–299 — bật/tắt bóng đèn SSTATUS_SIE)
+  static inline void intr_on()  { w_sstatus(r_sstatus() |  SSTATUS_SIE); } // Bật ngắt
+  static inline void intr_off() { w_sstatus(r_sstatus() & ~SSTATUS_SIE); } // Tắt ngắt
+
+  // File: kernel/trap.c (dòng 135–146 — hàm đón trap khi ĐANG ở trong Kernel!)
+  void kerneltrap() {
+    uint64 sepc = r_sepc();
+    uint64 sstatus = r_sstatus();
+    if((sstatus & SSTATUS_SPP) == 0)
+      panic("kerneltrap: not from supervisor mode"); // Bắt buộc phải đến từ S-Mode!
+    if(intr_get() != 0)
+      panic("kerneltrap: interrupts enabled");
+    ... // Xử lý ngắt thiết bị (đồng hồ/UART/đĩa) rồi khôi phục sepc & sstatus
+  }
+  ```
 
 #### Chặng 4 — Đưa khách về User: `usertrapret()` (`kernel/trap.c:90–130`) → `userret` (`trampoline.S:101–151`) → `sret`
 Xem trực tiếp code thật của cả hai hàm chiều về:
@@ -1491,6 +1645,20 @@ flowchart TD
 > userinit();                // Tạo tiến trình User đầu tiên (PID 1 -> /init)!
 > ...
 > scheduler();               // Vào vòng lặp chia ca vô tận!
+>
+> // File: kernel/proc.c (dòng 236–258 — bên trong userinit(): đẻ ra PID 1 đầu tiên!)
+> void userinit(void) {
+>   struct proc *p = allocproc();          // Lấy hồ sơ trống đầu tiên -> allocpid() trả PID = 1!
+>   initproc = p;
+>   uvmfirst(p->pagetable, initcode, sizeof(initcode)); // Chép mã máy gọi exec("/init") vào 0x0
+>   p->sz = PGSIZE;
+>   p->trapframe->epc = 0;                 // Kẹp sách ở đầu chương trình (0x0)
+>   p->trapframe->sp = PGSIZE;             // User Stack ở đỉnh trang đầu tiên
+>   safestrcpy(p->name, "initcode", sizeof(p->name));
+>   p->cwd = namei("/");                   // Thư mục hiện tại là gốc "/"
+>   p->state = RUNNABLE;                   // Sẵn sàng để scheduler() chọn chạy!
+>   release(&p->lock);
+> }
 > ```
 
 ---
@@ -1514,6 +1682,42 @@ flowchart LR
     SLEEPING -->|"Có dữ liệu đánh thức (wakeup)"| RUNNABLE
     RUNNING -->|"Gọi exit()"| ZOMBIE["ZOMBIE<br>(Đã chết, chờ cha gom)"]
     ZOMBIE -->|"Cha gọi wait() → freeproc()"| UNUSED
+```
+
+Xem luôn code thật của 4 mũi tên chuyển trạng thái (`yield`, `sched`, `sleep`, `wakeup`) trong `kernel/proc.c`:
+```c
+// File: kernel/proc.c (dòng 497–525 — yield() và sched(): nhường CPU về cho scheduler)
+void sched(void) {
+  int intena = mycpu()->intena;
+  swtch(&p->context, &mycpu()->context); // Đổi từ tiến trình p -> quay về scheduler()!
+  mycpu()->intena = intena;
+}
+void yield(void) {                       // Chạy khi hết lượt đồng hồ (timer interrupt)
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  p->state = RUNNABLE;                   // Đổi RUNNING -> RUNNABLE
+  sched();                               // Trả CPU lại cho scheduler()
+  release(&p->lock);
+}
+
+// File: kernel/proc.c (dòng 565–598 — sleep() và wakeup(): đi ngủ và đánh thức)
+// Bên trong sleep(void *chan, struct spinlock *lk):
+acquire(&p->lock); release(lk);
+p->chan = chan;
+p->state = SLEEPING;                     // Đổi RUNNING -> SLEEPING
+sched();                                 // Trả CPU cho scheduler()
+p->chan = 0;
+release(&p->lock); acquire(lk);
+
+// Bên trong wakeup(void *chan):
+for(p = proc; p < &proc[NPROC]; p++) {
+  if(p != myproc()){
+    acquire(&p->lock);
+    if(p->state == SLEEPING && p->chan == chan)
+      p->state = RUNNABLE;               // Đánh thức: đổi SLEEPING -> RUNNABLE!
+    release(&p->lock);
+  }
+}
 ```
 
 #### Câu hỏi kinh điển: Tại sao mỗi tiến trình có TẬN HAI chỗ cất thanh ghi là `trapframe` và `context` (`swtch.S`)?
@@ -1630,8 +1834,16 @@ Hãy so sánh **2 loại tham số** mà User gửi lên cho Kernel:
    - **TẠI SAO Kernel KHÔNG ĐƯỢC đọc thẳng `*0x2000` bằng con trỏ C thông thường?** Có 2 lý do chết người:
      1. *Lệch cuốn sổ:* Kernel đang cầm **cuốn sổ Kernel (`kernel_pagetable`)**, còn `0x2000` là địa chỉ trên **cuốn sổ User (`p->pagetable`)** — đọc thẳng sẽ đọc nhầm rác hoặc crash!
      2. *Lỗ hổng bảo mật:* Hacker bên User có thể cố tình lừa gửi con trỏ trỏ vào vùng bí mật của Kernel (`0x80000000`)!
-   - **Giải pháp an toàn (`kernel/vm.c:124–141, 425–444`):** Kernel dùng `argaddr()` để lấy địa chỉ `0x2000`, rồi dùng bộ ba hàm **`copyin()`** (User → Kernel), **`copyinstr()`** (chuỗi User → Kernel), hoặc **`copyout()`** (Kernel → User). Nhìn code thật bên dưới bạn thấy nó kiểm tra nghiêm ngặt `PTE_V`, `PTE_U` (và `PTE_W` trong `copyout`) trước khi copy từng byte:
+   - **Giải pháp an toàn (`kernel/syscall.c:66–80` & `kernel/vm.c:124–141, 402–479`):** Kernel dùng `argaddr()` / `argstr()` để lấy địa chỉ `0x2000`, rồi dùng bộ ba hàm **`copyin()`** (User → Kernel), **`copyinstr()`** (chuỗi User → Kernel), hoặc **`copyout()`** (Kernel → User). Nhìn code thật bên dưới bạn thấy nó kiểm tra nghiêm ngặt `PTE_V`, `PTE_U` (và `PTE_W` trong `copyout`) trước khi copy từng byte:
      ```c
+     // File: kernel/syscall.c (dòng 66–80 — lấy con trỏ và lấy chuỗi từ tham số User)
+     void argaddr(int n, uint64 *ip) { *ip = argraw(n); }
+     int  argstr(int n, char *buf, int max) {
+       uint64 addr;
+       argaddr(n, &addr);                  // Lấy địa chỉ ảo chuỗi từ thanh ghi a[n]
+       return fetchstr(addr, buf, max);    // Gọi copyinstr(p->pagetable, buf, addr, max)
+     }
+
      // File: kernel/vm.c (dòng 124–141 — walkaddr kiểm tra địa chỉ User có hợp lệ không)
      uint64
      walkaddr(pagetable_t pagetable, uint64 va)
@@ -1667,6 +1879,20 @@ Hãy so sánh **2 loại tham số** mà User gửi lên cho Kernel:
        return -1;                          // Cấm ghi đè lên trang code chỉ-đọc của User!
      pa0 = walkaddr(pagetable, va0);       // Vẫn kiểm tra PTE_V và PTE_U qua walkaddr()
      memmove((void *)(pa0 + (dstva - va0)), src, n);
+
+     // File: kernel/vm.c (dòng 456–478 — copyinstr() copy từng ký tự tới khi gặp '\0')
+     while(got_null == 0 && max > 0){
+       va0 = PGROUNDDOWN(srcva);
+       pa0 = walkaddr(pagetable, va0);     // Kiểm tra từng trang qua walkaddr()
+       if(pa0 == 0) return -1;
+       char *p = (char *)(pa0 + (srcva - va0));
+       while(n > 0){
+         if(*p == '\0'){ *dst = '\0'; got_null = 1; break; }
+         else *dst = *p;
+         --n; --max; p++; dst++;
+       }
+       srcva = va0 + PGSIZE;
+     }
      ```
 
 > **Liên hệ Đồ án 0:** Thầy hỏi *"Tại sao `sys_trace()` của em không dùng `copyin`/`copyout`?"* → Bạn trả lời gọn bâng: *"Dạ vì `trace(int mask)` chỉ truyền duy nhất 1 số nguyên `int` nằm sẵn trong thanh ghi `a0`, không truyền con trỏ vùng nhớ User, nên chỉ cần `argint(0, &mask)` là đủ!"*
@@ -1713,6 +1939,18 @@ acquire(struct spinlock *lk)
     ;                                                  // Nếu đang là 1 thì xoay vòng chờ (spin)
   __sync_synchronize();                            // Bước 3: Dựng hàng rào 'fence' cấm đảo lệnh
   lk->cpu = mycpu();
+}
+
+// File: kernel/spinlock.c (dòng 47–72 — hàm trả khóa release())
+void
+release(struct spinlock *lk)
+{
+  if(!holding(lk))
+    panic("release");
+  lk->cpu = 0;
+  __sync_synchronize();                            // Đảm bảo mọi lệnh ghi trong phòng hoàn tất trước khi nhả!
+  __sync_lock_release(&lk->locked);                // Lệnh nguyên tử amoswap.w zero -> đặt locked = 0
+  pop_off();                                       // Giảm noff và bật lại ngắt nếu đã trả hết khóa
 }
 
 // File: kernel/spinlock.c (dòng 89–110 — cơ chế đếm tầng khóa lồng nhau)
@@ -1786,6 +2024,17 @@ $U/usys.S : $U/usys.pl                     # Bước 1: Tự sinh file Assembly 
 
 $U/usys.o : $U/usys.S                      # Biên dịch user/usys.S -> user/usys.o
 	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
+
+# File: Makefile (dòng 277–288 và 306–317 — đóng gói fs.img, dọn clean, chạy QEMU)
+fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
+	mkfs/mkfs fs.img README $(UEXTRA) $(UPROGS) # Đóng gói _trace -> /trace vào ổ đĩa ảo!
+
+clean:
+	rm -rf */*.o */*.d */*.asm */*.sym $U/usys.S $U/_* $K/kernel mkfs/mkfs fs.img ...
+
+QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic ...
+qemu: $K/kernel fs.img
+	$(QEMU) $(QEMUOPTS)                         # Khởi động máy ảo RISC-V chạy kernel + fs.img!
 ```
 ```ld
 /* File: kernel/kernel.ld (dòng 10–19) */
