@@ -61,8 +61,27 @@ Trước khi đụng tới một dòng code nào, bạn cần biết chính xác
 
 ### 1.2. `PID` và `struct proc` (Hồ sơ lý lịch của tiến trình)
 - Để quản lý nhiều tiến trình cùng lúc, Kernel cấp cho mỗi tiến trình một con số nguyên duy nhất gọi là **`PID` (Process ID)** — giống như **số Căn cước công dân** (`1`, `2`, `3`, `4`...).
-- Đồng thời, Kernel giữ cho mỗi tiến trình một **tờ hồ sơ lý lịch** gọi là **`struct proc`** (trong sách giáo khoa gọi là **PCB — Process Control Block**, khai báo ở file `kernel/proc.h`). Tờ hồ sơ này ghi đầy đủ: `pid` là mấy, đang chạy hay đang ngủ (`state`), mở những file nào (`ofile[]`), đang ở thư mục nào (`cwd`), bộ nhớ lớn bao nhiêu (`sz`)...
-- Trong `xv6`, có tối đa **64 tiến trình** sống cùng lúc (khai báo `NPROC = 64` ở `kernel/param.h:1`).
+- Đồng thời, Kernel giữ cho mỗi tiến trình một **tờ hồ sơ lý lịch** gọi là **`struct proc`** (trong sách giáo khoa gọi là **PCB — Process Control Block**). Trong `xv6`, máy chạy tối đa **64 tiến trình** cùng lúc (`NPROC = 64`), tất cả nằm trong 1 mảng tĩnh `proc[64]`:
+  ```c
+  // File: kernel/param.h (dòng 1) & kernel/proc.c (dòng 11)
+  #define NPROC 64               // Tối đa 64 tiến trình sống cùng lúc
+  struct proc proc[NPROC];       // Kho chứa 64 tờ hồ sơ tiến trình
+
+  // File: kernel/proc.h (dòng 85–108 — tờ hồ sơ lý lịch của mỗi tiến trình)
+  struct proc {
+    struct spinlock lock;
+    enum procstate state;        // Trạng thái: UNUSED, RUNNABLE, RUNNING, SLEEPING, ZOMBIE...
+    int pid;                     // Số CCCD (Process ID)
+    struct proc *parent;         // Con trỏ tới tiến trình Cha
+    uint64 sz;                   // Kích thước bộ nhớ User (byte)
+    pagetable_t pagetable;       // Bản đồ bộ nhớ User riêng
+    struct trapframe *trapframe; // Tủ giữ 31 thanh ghi User khi vào Kernel
+    struct file *ofile[NOFILE];  // Mảng tối đa 16 cửa file đang mở (fd 0..15)
+    struct inode *cwd;           // Thư mục làm việc hiện tại
+    char name[16];               // Tên tiến trình (để debug)
+    int trace_mask;              // [Đồ án 0 thêm vào] Bảng công tắc theo dõi syscall!
+  };
+  ```
 
 ### 1.3. Ba lệnh "sinh tử" của tiến trình: `fork()`, `exec()`, `exit()` / `wait()`
 Trong hệ điều hành họ Unix (Linux, macOS, `xv6`), mọi chương trình mới đều được sinh ra bằng cặp đôi **`fork()` + `exec()`**:
@@ -167,8 +186,29 @@ Trong Đồ án 0 phía User, bạn chỉ gặp đúng **3 lệnh Assembly** si�
 - **System Call (Lời gọi hệ thống):** Là **phiếu yêu cầu giao dịch**. Chương trình User muốn đọc file (`read`), tạo con (`fork`), hay bật camera theo dõi (`trace`) thì không thể tự làm được — nó phải điền phiếu nhờ Kernel làm hộ!
 
 ### Phân biệt "Gọi hàm thường" (Function Call) vs "System Call"
-- **Gọi hàm thường** (ví dụ `atoi("32")` để đổi chữ `"32"` thành số `32`): Bạn ngồi ngay tại ghế khách hàng tự lấy máy tính bỏ túi ra bấm, không cần nhờ nhân viên ngân hàng → không cần đổi Mode, không cần `ecall`.
-- **Gọi System Call** (ví dụ `trace(32)`): Phải ghi con số `32` vào cuốn sổ `struct proc` cất trong kho của Kernel → khách hàng bắt buộc phải:
+Hãy nhìn thẳng code thật của 2 hàm trong `xv6` để thấy sự khác biệt 1 trời 1 vực:
+- **Gọi hàm thường** — ví dụ `atoi("32")` (`user/ulib.c:98-107`) chỉ tự tính toán trong User Mode, **không hề có `ecall`**:
+  ```c
+  // File: user/ulib.c (dòng 98–107) — Chạy 100% ở ghế khách hàng (User Mode)
+  int
+  atoi(const char *s)
+  {
+    int n = 0;
+    while('0' <= *s && *s <= '9')
+      n = n*10 + *s++ - '0';
+    return n;
+  }
+  ```
+- **Gọi System Call** — ví dụ `trace(32)` (`user/usys.S`, do `user/usys.pl` sinh ra) **bắt buộc nạp `a7` rồi bấm `ecall`** để nhờ Kernel ghi số `32` vào cuốn sổ `struct proc`:
+  ```asm
+  # File: user/usys.S — Phải nạp mã dịch vụ vào a7 và bấm chuông ecall!
+  .global trace
+  trace:
+   li a7, SYS_trace   # Ghi mã dịch vụ 22 vào thanh ghi a7 (a0 đã chứa số 32)
+   ecall              # Bấm chuông nâng quyền U-Mode -> S-Mode vào Kernel!
+   ret                # Khi Kernel trả kết quả vào a0 và chạy sret, quay về đây!
+  ```
+- Tóm gọn 6 bước khi gọi `trace(32)`:
   1. Bỏ tham số `32` vào thanh ghi **`a0`**.
   2. Ghi mã dịch vụ `22` (`SYS_trace`) vào thanh ghi **`a7`**.
   3. Bấm chuông gọi nhân viên bằng lệnh phần cứng **`ecall`**.
@@ -377,12 +417,27 @@ flowchart TD
 #### Màn 1: Khách hàng gọi `trace(32)` và bước qua cửa vào Kernel (Bước 1 → Bước 5)
 
 * **Bước 1 — Shell (`PID 2`) nhận lệnh và đẻ ra `PID 3`:**
-  - Bạn gõ `$ trace 32 grep hello README` rồi nhấn Enter.
-  - Shell (`PID 2`) không tự chạy lệnh đó (vì chạy xong sẽ mất luôn Shell!). Thay vào đó, Shell gọi `fork()` đẻ ra tiến trình con **`PID 3`**, còn Shell thì ngồi ngủ trong `wait()` chờ con làm xong.
-  - Tiến trình con `PID 3` gọi `exec("trace", ...)` để nạp chương trình `user/trace.c` vào chạy. Lúc này tờ hồ sơ của `PID 3` đang có `trace_mask = 0` (chưa bật công tắc nào).
+  - Bạn gõ `$ trace 32 grep hello README` rồi nhấn Enter. Shell (`PID 2`) chạy `fork1()` đẻ con `PID 3`, rồi con chạy `runcmd()` gọi `exec("trace", ...)`:
+    ```c
+    // File: user/sh.c (dòng 168–170 và dòng 75–81 trong runcmd())
+    if(fork1() == 0)                 // Shell (PID 2) đẻ ra con PID 3
+      runcmd(parsecmd(buf));         // Con chạy runcmd()
+    wait(0);                         // Shell (PID 2) ngủ chờ con làm xong
+    ...
+    case EXEC:
+      ecmd = (struct execcmd*)cmd;
+      exec(ecmd->argv[0], ecmd->argv); // PID 3 gọi exec("trace", ["trace","32",...])
+    ```
+  - Lúc này tờ hồ sơ của `PID 3` đang có `trace_mask = 0` (chưa bật công tắc nào).
 
 * **Bước 2 — `user/trace.c` chuẩn bị gọi `trace(32)` (đang ở User Mode):**
-  - Hàm `main()` đọc chữ `"32"` từ dòng lệnh, gọi hàm `atoi("32")` để đổi thành số nguyên `32`, rồi chạy lệnh `trace(32)`.
+  ```c
+  // File: user/trace.c (dòng 17–20)
+  if (trace(atoi(argv[1])) < 0) {    // atoi("32") = 32 -> gọi trace(32)!
+    fprintf(2, "%s: trace failed\n", argv[0]);
+    exit(1);
+  }
+  ```
   - Theo quy ước RISC-V (Chương 2), ngay trước khi nhảy vào hàm `trace`, trình biên dịch tự động bỏ số **`32`** vào thanh ghi **`a0`**.
 
 * **Bước 3 — `user/usys.S` nạp mã dịch vụ `22` và bấm chuông `ecall` (vẫn ở User Mode):**
@@ -590,10 +645,21 @@ flowchart TD
          ```
        - `grep` nhận `n = 0`, điều kiện `while(... > 0)` bị sai → **thoát vòng lặp `while`**!
 
-  * **Bước 10c — `grep` đóng file và kết thúc (`user/grep.c:60–62`):**
+  * **Bước 10c — `grep` đóng file và kết thúc (`user/grep.c:60–62` & `kernel/proc.c:414–426`):**
     - Dòng `60`: gọi `close(3)` (`a7 = 21`, bit `21` trong `32` là `0` → không in) để đóng file `README`.
     - Dòng `62`: gọi `exit(0)` (`a7 = 2`). `PID 3` chuyển sang trạng thái `ZOMBIE`, đánh thức cha là **Shell (`PID 2`)** đang ngủ trong `wait(0)`.
-    - Shell (`PID 2`) tỉnh dậy, thu gom xóa sạch hồ sơ `PID 3` (gọi `freeproc()` đặt lại `trace_mask = 0`), rồi in lại dấu nhắc `$ ` chờ bạn gõ lệnh tiếp theo!
+    - Shell (`PID 2`) tỉnh dậy bên trong hàm `wait()` của Kernel, gọi `freeproc(pp)` xóa sạch hồ sơ `PID 3` (đặt lại `trace_mask = 0`) rồi in lại dấu nhắc `$ `:
+      ```c
+      // File: kernel/proc.c (dòng 414–426 — trong wait() của tiến trình Cha)
+      if(pp->state == ZOMBIE){
+        pid = pp->pid;
+        ...
+        freeproc(pp);       // Dọn sạch RAM & đặt lại pp->trace_mask = 0, pp->state = UNUSED
+        release(&pp->lock);
+        release(&wait_lock);
+        return pid;         // Trả về cho Shell (PID 2) tiếp tục vòng lặp in "$ "!
+      }
+      ```
 
 > **Tóm gọn Mục 5.2 trong 3 câu để không bao giờ quên:**
 > - **Màn 1–2 (Bước 1–8):** `trace.c` gọi `trace(32)` → đi qua `ecall` vào Kernel → `sys_trace()` ghi số `32` vào hồ sơ `PID 3` → trả `0` về User.
@@ -753,38 +819,85 @@ struct proc {
 ### File 7: `kernel/proc.c` (Sửa 3 chỗ: `allocproc`, `freeproc`, `fork`)
 
 ```c
-// Chỗ 1: Trong allocproc() (dòng 149) — Khi cấp tờ hồ sơ mới cho tiến trình mới
+// Chỗ 1: Trong allocproc() (File: kernel/proc.c, dòng 110–152) — Cấp tờ hồ sơ mới
+static struct proc*
+allocproc(void)
+{
+  struct proc *p;
+  for(p = proc; p < &proc[NPROC]; p++) {       // Quét 64 ô tìm ô UNUSED
+    acquire(&p->lock);
+    if(p->state == UNUSED) goto found;
+    else release(&p->lock);
+  }
+  return 0;
+
 found:
   p->pid = allocpid();
   p->state = USED;
-  ...
-  p->context.ra = (uint64)forkret;
+  if((p->trapframe = (struct trapframe *)kalloc()) == 0){ ... } // Cấp 4KB cho tủ trapframe
+  p->pagetable = proc_pagetable(p);                             // Tạo sổ User Page Table
+  memset(&p->context, 0, sizeof(p->context));
+  p->context.ra = (uint64)forkret;             // Hẹn lần chạy đầu nhảy vào forkret()
   p->context.sp = p->kstack + PGSIZE;
 
-  p->trace_mask = 0;   // [MỚI] Mặc định tiến trình mới sinh ra KHÔNG bị trace
+  p->trace_mask = 0;   // [MỚI THÊM] Mặc định tiến trình mới sinh ra KHÔNG bị trace
 
-  return p;
+  return p;            // Lưu ý: trả về khi p->lock VẪN ĐANG ĐƯỢC GIỮ!
+}
 ```
 
 ```c
-// Chỗ 2: Trong freeproc() (dòng 173) — Khi dọn dẹp tờ hồ sơ của tiến trình đã chết
+// Chỗ 2: Trong freeproc() (File: kernel/proc.c, dòng 158–175) — Thu hồi hồ sơ tiến trình chết
+static void
+freeproc(struct proc *p)
+{
+  if(p->trapframe)
+    kfree((void*)p->trapframe);                // Trả trang RAM tủ trapframe
+  p->trapframe = 0;
+  if(p->pagetable)
+    proc_freepagetable(p->pagetable, p->sz);   // Trả toàn bộ RAM User của tiến trình
+  p->pagetable = 0;
+  p->sz = 0;
+  p->pid = 0;
+  p->parent = 0;
+  p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
-  p->trace_mask = 0;   // [MỚI] Xóa sạch dấu vết cũ trước khi trả ô về UNUSED
+  p->trace_mask = 0;   // [MỚI THÊM] Xóa sạch dấu vết cũ trước khi trả ô về UNUSED
   p->state = UNUSED;
+}
 ```
 
 ```c
-// Chỗ 3: Trong fork() (dòng 309) — Khi tiến trình cha 'p' đẻ ra tiến trình con 'np'
-  // copy saved user registers.
-  *(np->trapframe) = *(p->trapframe);
+// Chỗ 3: Trong fork() (File: kernel/proc.c, dòng 283–332) — Cha 'p' nhân bản ra Con 'np'
+int
+fork(void)
+{
+  int i, pid;
+  struct proc *np;
+  struct proc *p = myproc();
 
-  // Cause fork to return 0 in the child.
-  np->trapframe->a0 = 0;
+  if((np = allocproc()) == 0) return -1;       // Tạo hồ sơ con (lúc này np->trace_mask == 0)
+  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){ ... return -1; } // Copy RAM User
+  np->sz = p->sz;
 
-  // copy trace mask
-  np->trace_mask = p->trace_mask;   // [MỚI] Con kế thừa y hệt công tắc của Cha!
+  *(np->trapframe) = *(p->trapframe);          // Copy sạch 31 thanh ghi User của cha
+  np->trapframe->a0 = 0;                       // Riêng a0 của con = 0 (để con nhận fork()==0)
+
+  np->trace_mask = p->trace_mask;              // [MỚI THÊM] Con kế thừa y hệt công tắc của Cha!
+
+  for(i = 0; i < NOFILE; i++)                  // Copy các cửa file đang mở (fd 0, 1, 2...)
+    if(p->ofile[i]) np->ofile[i] = filedup(p->ofile[i]);
+  np->cwd = idup(p->cwd);
+  safestrcpy(np->name, p->name, sizeof(p->name));
+
+  pid = np->pid;
+  release(&np->lock);                          // Nhả khóa con (từ allocproc)
+  acquire(&wait_lock); np->parent = p; release(&wait_lock);
+  acquire(&np->lock);  np->state = RUNNABLE; release(&np->lock); // Cho scheduler chạy con!
+  return pid;                                  // Trả PID của con cho Cha!
+}
 ```
 
 > **Giảng viên giải thích 3 câu hỏi hay gặp ở file này:**
@@ -900,7 +1013,12 @@ syscall(void)
 >    - Nhiều bạn thấy dấu `*`, `()`, `[]` rối mắt — thật ra nó siêu đơn giản! Bình thường bạn có mảng số nguyên `int a[]`, còn ở đây `syscalls[]` là **một mảng chứa địa chỉ các hàm (mảng con trỏ hàm)**, trong đó mỗi hàm đều nhận `(void)` và trả về `uint64`. Nhờ vậy, khi muốn gọi hàm số `22`, ta chỉ cần viết gọn lỏn `syscalls[22]()` là máy tự nhảy vào chạy `sys_trace()`!
 >    - Cú pháp **`[SYS_trace] sys_trace`** (gọi là *Designated Initializer* của chuẩn C99) nghĩa là: *"Bỏ hàm `sys_trace` vào đúng ô số `22` của mảng!"*. Viết chỉ đích danh số ô như vậy sẽ không bao giờ bị lệch vị trí dù sau này có thêm/xóa dòng nào!
 > 3. **Dòng `if(num > 0 && num < NELEM(syscalls) && syscalls[num])` dùng để làm gì?**
->    - `NELEM(syscalls)` (định nghĩa ở `kernel/defs.h:189`: `sizeof(x)/sizeof((x)[0])`) là công thức đếm số ô của mảng — ở đây mảng có chỉ số `0..22` nên tổng cộng `23` ô (`NELEM == 23`).
+>    - Macro `NELEM` định nghĩa tại `kernel/defs.h:189`:
+>      ```c
+>      // File: kernel/defs.h (dòng 189)
+>      #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
+>      ```
+>      Đây là công thức đếm số ô của mảng — ở đây mảng `syscalls` có chỉ số `0..22` nên tổng cộng `23` ô (`NELEM == 23`).
 >    - Dòng `if` này giống **bác bảo vệ kiểm tra vé**: nếu một chương trình lỗi hoặc kẻ gian cố tình nhét số bậy (`0`, `-1`, `999`) vào `a7` rồi bấm `ecall`, bác bảo vệ chặn lại ngay, nhảy xuống nhánh `else` in `unknown sys call` và trả về `-1`, tuyệt đối không đọc vượt ra ngoài mảng gây sập Kernel!
 > 4. **Tại sao `if((p->trace_mask >> num) & 1)` phải đặt SAU `p->trapframe->a0 = syscalls[num]()`?**
 >    - Phải chạy xong `syscalls[num]()` mới có **giá trị trả về** nằm trong `p->trapframe->a0` để in! (Nếu đặt lên trước, `a0` lúc đó đang là đối số đầu vào chứ chưa phải kết quả!).
@@ -941,7 +1059,23 @@ Cùng giải mã từng con số một để thầy hỏi dòng nào bạn cũng
    - Khi `exec()` thành công, nó nhảy thẳng vào hàm `main(int argc, char *argv[])` của `grep`. Theo quy ước RISC-V, `main` nhận `argc` ở thanh ghi `a0` và `argv` ở `a1`. Kernel gán `a1 = sp` (mảng `argv`), rồi cho `exec()` `return argc` để `syscall()` tự ghi `argc` vào `a0`!
    - Ta truyền 3 từ `["grep", "hello", "README"]` → `argc = 3` → **`syscall exec -> 3`**!
 4. **BẪY #2 — Tại sao `syscall open -> 3`?**
-   - Cửa `0` (`stdin`), `1` (`stdout`), `2` (`stderr`) đã bị `init` mở sẵn cho `console`, nên cửa trống nhỏ nhất cấp cho file `README` là **`3`**.
+   - Cửa `0` (`stdin`), `1` (`stdout`), `2` (`stderr`) đã bị `init` mở sẵn cho `console`. Khi `open()` chạy, Kernel gọi `fdalloc()` duyệt mảng `p->ofile[]` từ `0` lên và chọn ô trống đầu tiên — chính là **`3`**:
+     ```c
+     // File: kernel/sysfile.c (dòng 39–52)
+     static int
+     fdalloc(struct file *f)
+     {
+       int fd;
+       struct proc *p = myproc();
+       for(fd = 0; fd < NOFILE; fd++){
+         if(p->ofile[fd] == 0){   // 0, 1, 2 đã có chủ -> gặp ô 3 trống đầu tiên!
+           p->ofile[fd] = f;
+           return fd;             // Trả về fd = 3!
+         }
+       }
+       return -1;
+     }
+     ```
 5. **BẪY #3 — Tại sao `read` ra `1023`, rồi giảm dần, cuối cùng `0` (sao không phải `1024`)?**
    - Mở `user/grep.c:8,18`:
      ```c
@@ -1010,9 +1144,33 @@ Giả sử `sh` và `grep` đang chạy cùng lúc. Cả hai chương trình đ�
    Tại một thời điểm, CPU chỉ cầm được **1 cuốn sổ duy nhất**. Thanh ghi **`satp`** chính là nơi ghi xem CPU đang cầm cuốn sổ nào:
    - Lúc chạy User (`grep`) → `satp` cầm sổ của `grep` (`p->pagetable`).
    - Lúc vào Kernel (`syscall`) → CPU phải **đổi `satp` sang cầm sổ của Kernel** (`kernel_pagetable`).
+   ```c
+   // File: kernel/riscv.h (dòng 225–227) — cách tạo giá trị nạp vào thanh ghi satp
+   #define SATP_SV39 (8L << 60)                                    // Chọn chế độ Sv39 (3 tầng)
+   #define MAKE_SATP(pagetable) (SATP_SV39 | (((uint64)pagetable) >> 12))
+   ```
 
-**Thêm 3 mảnh kiến thức nhỏ về cuốn sổ này (nhớ đúng ý chính, không cần học vẹt công thức):**
-- **Trang nhớ (Page) & Cây 3 tầng Sv39:** Nếu dịch lẻ từng byte thì cuốn sổ sẽ dày hàng tỷ dòng! Nên CPU gom mỗi **4096 byte (4KB = `PGSIZE`)** thành **1 Trang (Page)** rồi dịch theo trang. Kiến trúc RISC-V trong `xv6` dùng chế độ **Sv39**: chia cuốn sổ thành **mục lục 3 cấp** giống mục lục sách (*Tập `L2` → Chương `L1` → Trang `L0`*), dùng tới trang nào mới tạo mục tới đó nên rất tiết kiệm RAM.
+**Thêm 3 mảnh kiến thức nhỏ về cuốn sổ này (nhớ đúng ý chính, kèm code thật):**
+- **Trang nhớ (Page) & Cây 3 tầng Sv39:** Nếu dịch lẻ từng byte thì cuốn sổ sẽ dày hàng tỷ dòng! Nên CPU gom mỗi **4096 byte (4KB = `PGSIZE`)** thành **1 Trang (Page)** rồi dịch theo trang. Kiến trúc RISC-V trong `xv6` dùng chế độ **Sv39**: chia cuốn sổ thành **mục lục 3 cấp** giống mục lục sách (*Tập `L2` → Chương `L1` → Trang `L0`*), dùng tới trang nào mới tạo mục tới đó nên rất tiết kiệm RAM. Xem hàm `walk()` duyệt 3 tầng này trong `kernel/vm.c`:
+  ```c
+  // File: kernel/vm.c (dòng 96–118 — walk(): tra mục lục 3 tầng L2 -> L1 -> L0)
+  pte_t *
+  walk(pagetable_t pagetable, uint64 va, int alloc)
+  {
+    if(va >= MAXVA) panic("walk");
+    for(int level = 2; level > 0; level--) {           // Đi từ tầng 2 -> tầng 1
+      pte_t *pte = &pagetable[PX(level, va)];          // Lấy 9 bit chỉ mục ở tầng này
+      if(*pte & PTE_V) {
+        pagetable = (pagetable_t)PTE2PA(*pte);         // Nhảy xuống bảng tầng dưới
+      } else {
+        if(!alloc || (pagetable = (pde_t*)kalloc()) == 0) return 0;
+        memset(pagetable, 0, PGSIZE);
+        *pte = PA2PTE(pagetable) | PTE_V;
+      }
+    }
+    return &pagetable[PX(0, va)];                      // Trả về con trỏ tới mục PTE tầng 0!
+  }
+  ```
 - **Mục PTE & 5 lá cờ quyền hạn (`kernel/riscv.h:354, 360–364`):** Mỗi dòng kết quả trong sổ gọi là **1 PTE** (*Page Table Entry*), ghi 2 thứ: **(1) Vị trí trang RAM thật**, và **(2) 5 biển báo quyền hạn** trước cửa phòng:
   ```c
   // File: kernel/riscv.h (dòng 354, 360–364)
@@ -1040,7 +1198,24 @@ Từ tình huống oái oăm đó, bắt buộc sinh ra **2 vấn đề** — v�
 
 1. **Vấn đề 1 → Sinh ra `TRAPFRAME` ("Tủ giữ đồ của khách"):**  
    Muốn chạy code C của Kernel (`usertrap`, `syscall`), Kernel sẽ phải dùng các thanh ghi `a0, t0, sp...` → sẽ **xóa nát hết 31 thanh ghi của User**!  
-   → **Giải pháp:** Cấp cho mỗi tiến trình 1 trang nhớ gọi là **`TRAPFRAME`**, giống như **tủ giữ đồ ở cửa ngân hàng** — việc đầu tiên khi vào Kernel là cất sạch 31 thanh ghi của User vào tủ này, lát xong việc mở tủ trả lại nguyên vẹn!
+   → **Giải pháp:** Cấp cho mỗi tiến trình 1 trang nhớ gọi là **`TRAPFRAME`**, giống như **tủ giữ đồ ở cửa ngân hàng** — việc đầu tiên khi vào Kernel là cất sạch 31 thanh ghi của User vào tủ này, lát xong việc mở tủ trả lại nguyên vẹn! Nhìn cấu trúc tủ `struct trapframe` trong `kernel/proc.h` (chú ý các con số offset `0, 8, 16, 24, 32, 112, 168` — chúng khớp từng byte với `kernel/trampoline.S` ở mục 9.4!):
+   ```c
+   // File: kernel/proc.h (dòng 43–80 — cấu trúc 288 byte của tủ giữ đồ trapframe)
+   struct trapframe {
+     /*   0 */ uint64 kernel_satp;   // Cuốn sổ Kernel Page Table
+     /*   8 */ uint64 kernel_sp;     // Đỉnh Kernel Stack của tiến trình
+     /*  16 */ uint64 kernel_trap;   // Địa chỉ hàm usertrap()
+     /*  24 */ uint64 epc;           // Kẹp sách lưu địa chỉ lệnh User
+     /*  32 */ uint64 kernel_hartid; // Số thứ tự lõi CPU (tp)
+     /*  40 */ uint64 ra;            // Từ offset 40..280: 31 thanh ghi của User
+     /*  48 */ uint64 sp;
+     ...
+     /* 112 */ uint64 a0;            // <-- Đối số 0 (mask=32) & kết quả trả về!
+     /* 120 */ uint64 a1; ... /* 160 */ uint64 a6;
+     /* 168 */ uint64 a7;            // <-- Số hiệu System Call (SYS_trace=22)!
+     /* 176 */ uint64 s2; ... /* 280 */ uint64 t6;
+   };
+   ```
 2. **Vấn đề 2 → Sinh ra `TRAMPOLINE` ("Cây cầu chung tọa độ"):**  
    Để vào nhà Kernel, CPU phải chạy lệnh đổi sổ `csrw satp` (từ sổ User → sổ Kernel). Hãy tưởng tượng CPU đang đứng ở địa chỉ `X` trên sổ User để chạy lệnh `csrw satp`. Ngay mili-giây sau khi đổi sang sổ Kernel, con trỏ lệnh `PC` sẽ bước tiếp sang lệnh `X + 4`. **Nếu trên sổ Kernel, địa chỉ `X + 4` lại trống trơn hoặc là code khác → CPU hụt chân rơi xuống vực (crash ngay)!**  
    → **Giải pháp:** Đặt đoạn code chuyển đổi (`kernel/trampoline.S`) lên một trang nhớ tên là **`TRAMPOLINE`**, và gắn nó ở **CÙNG MỘT ĐỊA CHỈ ẢO CAO NHẤT (`MAXVA - 4096`)** trên **CẢ HAI cuốn sổ** (sổ User lẫn sổ Kernel)! Nhìn hình 2 cuốn sổ đặt cạnh nhau là hiểu ngay:
@@ -1089,6 +1264,17 @@ Ngoài 32 thanh ghi thông thường (`a0..a7`, `sp`, `ra`...), CPU RISC-V có 5
 | **`scause`** | **Tờ giấy ghi lý do bấm chuông** | Phần cứng tự ghi nguyên nhân trap vào đây: số **`8`** nghĩa là *"User vừa bấm `ecall` gọi System Call"* |
 | **`sstatus`** | **Bảng 2 bóng đèn trạng thái** | Đèn **`SPP`**: nhớ mode trước đó (`0` = User, `1` = Kernel). Đèn **`SIE` / `SPIE`**: bật/tắt ngắt phần cứng |
 | **`sscratch`** | **Cái khay trống để đồ tạm** | 1 ô nhớ trống cho `uservec` đặt tạm thanh ghi `a0` trong lúc đi tìm chìa khóa mở tủ `TRAPFRAME` |
+
+*(Trong `kernel/trap.c`, mỗi khi bạn thấy hàm `r_sepc()`, `r_scause()`, `w_stvec(...)`... thì chúng đều là các hàm đọc/ghi CSR 1 dòng định nghĩa sẵn trong `kernel/riscv.h`!)*
+```c
+// File: kernel/riscv.h (dòng 51–261, trích các hàm hay gặp trong kernel/trap.c)
+static inline uint64 r_sstatus() { uint64 x; asm volatile("csrr %0, sstatus" : "=r" (x)); return x; }
+static inline void   w_sstatus(uint64 x) { asm volatile("csrw sstatus, %0" : : "r" (x)); }
+static inline uint64 r_sepc()    { uint64 x; asm volatile("csrr %0, sepc" : "=r" (x)); return x; }
+static inline void   w_sepc(uint64 x)    { asm volatile("csrw sepc, %0" : : "r" (x)); }
+static inline uint64 r_scause()  { uint64 x; asm volatile("csrr %0, scause" : "=r" (x)); return x; }
+static inline void   w_stvec(uint64 x)   { asm volatile("csrw stvec, %0" : : "r" (x)); }
+```
 
 ---
 
@@ -1269,8 +1455,19 @@ flowchart TD
 > 3. **Tại sao phải chép `hartid` vào thanh ghi `tp` (`kernel/start.c:44-45`)?**  
 >    Máy tính có nhiều lõi CPU (lõi `0`, lõi `1`, lõi `2`...). Chỉ ở M-Mode phần cứng mới cho đọc số thứ tự lõi (`mhartid`); xuống S-Mode thì bị cấm đọc! Nên trước khi rời M-Mode, `start.c` khéo léo ghi số thứ tự lõi vào thanh ghi đa dụng `tp`. Nhờ đó về sau ở S-Mode, hàm `cpuid()` (`kernel/proc.c:65`) chỉ cần liếc thanh ghi `tp` là biết ngay mình đang chạy trên lõi CPU số mấy!
 >
+> ```asm
+> # File: kernel/entry.S (dòng 7–19 — Chặng 1: chạy tại 0x80000000 ở Machine Mode)
+> _entry:
+>         la sp, stack0        # Lấy mảng stack0 (khai báo trong start.c: char stack0[4096*NCPU])
+>         li a0, 1024*4
+>         csrr a1, mhartid     # Đọc số thứ tự lõi CPU (0, 1, 2...)
+>         addi a1, a1, 1
+>         mul a0, a0, a1
+>         add sp, sp, a0       # sp = stack0 + (hartid + 1) * 4096 -> đã có stack chạy C!
+>         call start           # Nhảy sang hàm start() trong kernel/start.c
+> ```
 > ```c
-> // File: kernel/start.c (dòng 18–48 — trích các dòng cốt lõi lúc boot)
+> // File: kernel/start.c (dòng 18–48 — Chặng 2: bàn giao từ M-Mode xuống S-Mode)
 > unsigned long x = r_mstatus();
 > x &= ~MSTATUS_MPP_MASK;
 > x |= MSTATUS_MPP_S;        // Hẹn mret hạ xuống Supervisor Mode (S-Mode)
@@ -1283,6 +1480,17 @@ flowchart TD
 > int id = r_mhartid();      // Đọc số thứ tự lõi CPU (chỉ đọc được ở M-Mode!)
 > w_tp(id);                  // Cất vào thanh ghi tp để cpuid() đọc sau này
 > asm volatile("mret");      // Chuyển M-Mode -> S-Mode và nhảy vào main()!
+>
+> // File: kernel/main.c (dòng 19–44 — Chặng 3: khởi tạo toàn bộ phân hệ Kernel)
+> kinit();                   // Khởi tạo kho RAM vật lý (cắt thành từng trang 4KB)
+> kvminit();                 // Dựng cuốn sổ địa chỉ Kernel (kernel_pagetable)
+> kvminithart();             // Bật bộ nhớ ảo Sv39
+> procinit();                // Khởi tạo bảng 64 hồ sơ tiến trình proc[NPROC]
+> trapinit();                // Khởi tạo hệ thống xử lý trap
+> ...
+> userinit();                // Tạo tiến trình User đầu tiên (PID 1 -> /init)!
+> ...
+> scheduler();               // Vào vòng lặp chia ca vô tận!
 > ```
 
 ---
@@ -1453,6 +1661,12 @@ Hãy so sánh **2 loại tham số** mà User gửi lên cho Kernel:
        }
        return 0;
      }
+
+     // File: kernel/vm.c (dòng 402–412 — copyout() kiểm tra thêm quyền ghi PTE_W!)
+     if((*pte & PTE_W) == 0)
+       return -1;                          // Cấm ghi đè lên trang code chỉ-đọc của User!
+     pa0 = walkaddr(pagetable, va0);       // Vẫn kiểm tra PTE_V và PTE_U qua walkaddr()
+     memmove((void *)(pa0 + (dstva - va0)), src, n);
      ```
 
 > **Liên hệ Đồ án 0:** Thầy hỏi *"Tại sao `sys_trace()` của em không dùng `copyin`/`copyout`?"* → Bạn trả lời gọn bâng: *"Dạ vì `trace(int mask)` chỉ truyền duy nhất 1 số nguyên `int` nằm sẵn trong thanh ghi `a0`, không truyền con trỏ vùng nhớ User, nên chỉ cần `argint(0, &mask)` là đủ!"*
@@ -1465,8 +1679,21 @@ Tách thành **4 chuyện nhỏ siêu dễ hiểu**:
 
 #### Chuyện 1: Tại sao máy nhiều lõi CPU lại cần Khóa quay (Spinlock)?
 Tưởng tượng máy có 2 lõi CPU cùng gọi `allocpid()` để cấp số `PID` mới cùng một tích tắc:
-- Cả lõi 0 lẫn lõi 1 cùng đọc `nextpid` thấy bằng **`5`**.
-- Cả hai cùng tăng lên `6` và **cùng cấp `PID = 5` cho 2 tiến trình khác nhau** → lỗi tranh chấp dữ liệu (**Race Condition**)!
+- Nếu không có khóa: cả lõi 0 lẫn lõi 1 cùng đọc `nextpid` thấy bằng **`5`**, cả hai cùng tăng lên `6` và **cùng cấp `PID = 5` cho 2 tiến trình khác nhau** → lỗi tranh chấp dữ liệu (**Race Condition**)!
+- Xem cách `xv6` bảo vệ `nextpid` bằng khóa `pid_lock` trong `kernel/proc.c:92-103`:
+  ```c
+  // File: kernel/proc.c (dòng 92–103)
+  int
+  allocpid()
+  {
+    int pid;
+    acquire(&pid_lock);   // Cầm chìa khóa trước khi đụng vào biến dùng chung nextpid!
+    pid = nextpid;
+    nextpid = nextpid + 1;
+    release(&pid_lock);   // Xong việc thì trả chìa khóa cho lõi CPU khác vào!
+    return pid;
+  }
+  ```
 
 Để giải quyết, `xv6` dùng **Spinlock** (`kernel/spinlock.c`) — giống như **1 chiếc chìa khóa nhà vệ sinh công cộng duy nhất**:
 - Ai muốn sửa biến dùng chung phải gọi **`acquire(&lk)`** để cầm chìa khóa.
